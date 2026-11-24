@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-pascoplot+json">
+    <comment>PascoPlot Session</comment>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.pascoplot"/>
+    <icon name="pascoplot"/>
+  </mime-type>
+</mime-info>

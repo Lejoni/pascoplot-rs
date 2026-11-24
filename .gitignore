@@ -1,0 +1,19 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Packaging / temporary outputs
+PascoPlot.app/
+*.iconset/
+*.icns
+*.ico
+.*.tmp.*
+
+# Editor / OS metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

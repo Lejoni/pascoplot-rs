@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pascoplot-core",
+    "crates/pascoplot-ble",
+    "crates/pascoplot-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust cross-platform PASCO wireless sensor plotter (Wayland Linux, Windows, macOS)"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+egui = "0.31"
+egui_tiles = "0.12"
+notify = "8"
+pascorust = { path = "../pascorust", features = ["serde"] }
+resvg = "0.45"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PascoPlot
+GenericName=PASCO Wireless Sensor Plotter
+Comment=Plot live data, kinematic graphs, and curve fits from PASCO Bluetooth sensors
+Exec=pascoplot %f
+Icon=pascoplot
+Terminal=false
+Categories=Education;Science;Physics;
+StartupWMClass=pascoplot
+MimeType=application/x-pascoplot+json;text/csv;

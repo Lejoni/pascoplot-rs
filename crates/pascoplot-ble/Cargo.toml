@@ -1,0 +1,12 @@
+[package]
+name = "pascoplot-ble"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pascoplot-core = { path = "../pascoplot-core" }
+pascorust.workspace = true
+tokio.workspace = true
+tracing.workspace = true
