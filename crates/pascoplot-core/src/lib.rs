@@ -17,6 +17,6 @@ pub use mathexpr::MathExpr;
 pub use session::{
     CalculatedColumn, GraphAnalysisEntry, GraphConfig, InteractionMode, MAX_GRAPHS,
     MeasurementSpec, NodeKind, PlotPoint, PlotSeries, QuantitySpec, Run, Sample, SensorState,
-    Session, TriggerConfig, TriggerEdge,
+    Session, TriggerConfig, TriggerEdge, format_quantity_label, format_quantity_name,
 };
 pub use simulator::SimSensorKind;

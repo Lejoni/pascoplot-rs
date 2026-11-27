@@ -227,6 +227,12 @@ pub struct GraphConfig {
     pub view_x: Option<(f64, f64)>,
     /// Custom zoomed/panned Y bounds (`None` = auto-fit).
     pub view_y: Option<(f64, f64)>,
+    /// Custom zoomed/panned FFT frequency X bounds (`None` = auto-fit).
+    #[serde(default)]
+    pub fft_view_x: Option<(f64, f64)>,
+    /// Custom zoomed/panned FFT amplitude Y bounds (`None` = auto-fit).
+    #[serde(default)]
+    pub fft_view_y: Option<(f64, f64)>,
 }
 
 /// One plottable `(x, y)` data point linked back to its run & sample index.
@@ -370,6 +376,8 @@ impl Session {
                 range: None,
                 view_x: None,
                 view_y: None,
+                fft_view_x: None,
+                fft_view_y: None,
             }],
             quantities: Vec::new(),
             trigger: TriggerConfig::default(),
@@ -587,6 +595,39 @@ impl Session {
                 measurements: Vec::new(),
             });
             self.next_color_index += 1;
+        }
+    }
+
+    /// Returns `true` if any recorded run contains samples for `sensor_id`.
+    #[must_use]
+    pub fn sensor_has_recorded_data(&self, sensor_id: &str) -> bool {
+        let prefix = format!("{sensor_id}:");
+        self.runs.iter().any(|r| {
+            r.samples
+                .iter()
+                .any(|s| s.values.keys().any(|k| k.starts_with(&prefix)))
+        })
+    }
+
+    /// Returns `true` if a sensor should remain plottable/analyzable/exportable (either currently
+    /// connected OR disconnected after recording samples).
+    #[must_use]
+    pub fn sensor_is_plottable(&self, sensor: &SensorState) -> bool {
+        sensor.connected || self.sensor_has_recorded_data(&sensor.id)
+    }
+
+    /// Mark a sensor as disconnected while preserving its metadata and recorded runs on graphs.
+    /// If the sensor has no recorded data, removes it from the list cleanly.
+    pub fn mark_sensor_disconnected(&mut self, id: &str) {
+        if self.sensor_has_recorded_data(id) {
+            if let Some(s) = self.sensors.iter_mut().find(|s| s.id == id) {
+                s.connected = false;
+                s.connecting = false;
+                s.battery_level = None;
+            }
+            self.rebuild_quantities();
+        } else {
+            self.remove_sensor(id);
         }
     }
 
@@ -943,6 +984,8 @@ impl Session {
             range: None,
             view_x: None,
             view_y: None,
+            fft_view_x: None,
+            fft_view_y: None,
         });
         Some(id)
     }
@@ -955,47 +998,82 @@ impl Session {
         self.graphs.retain(|g| g.id != graph_id);
     }
 
-    /// Update a graph's view bounds, respecting `lock_x_axes` / `lock_y_axes`.
+    /// Update a graph's view bounds (time-domain or FFT depending on `show_fft`),
+    /// respecting `lock_x_axes` / `lock_y_axes`.
     pub fn set_graph_view(
         &mut self,
         graph_id: usize,
         new_x: Option<(f64, f64)>,
         new_y: Option<(f64, f64)>,
     ) {
+        let is_fft = self
+            .graphs
+            .iter()
+            .find(|g| g.id == graph_id)
+            .is_some_and(|g| g.show_fft);
         let lock_x = self.lock_x_axes;
         let lock_y = self.lock_y_axes;
         for g in &mut self.graphs {
-            if let Some(vx) = new_x
-                && (g.id == graph_id || lock_x)
-            {
-                g.view_x = Some(vx);
-            }
-            if let Some(vy) = new_y
-                && (g.id == graph_id || lock_y)
-            {
-                g.view_y = Some(vy);
+            if is_fft {
+                if let Some(vx) = new_x
+                    && (g.id == graph_id || (lock_x && g.show_fft))
+                {
+                    g.fft_view_x = Some(vx);
+                }
+                if let Some(vy) = new_y
+                    && (g.id == graph_id || (lock_y && g.show_fft))
+                {
+                    g.fft_view_y = Some(vy);
+                }
+            } else {
+                if let Some(vx) = new_x
+                    && (g.id == graph_id || lock_x)
+                {
+                    g.view_x = Some(vx);
+                }
+                if let Some(vy) = new_y
+                    && (g.id == graph_id || lock_y)
+                {
+                    g.view_y = Some(vy);
+                }
             }
         }
     }
 
-    /// Reset zoom/pan to auto-fit on all graphs.
+    /// Reset zoom/pan to auto-fit on all graphs (both normal and FFT views).
     pub fn reset_all_views(&mut self) {
         for g in &mut self.graphs {
             g.view_x = None;
             g.view_y = None;
+            g.fft_view_x = None;
+            g.fft_view_y = None;
         }
     }
 
-    /// Reset zoom/pan on one graph (or all if locked).
+    /// Reset zoom/pan on one graph (or all matching-mode graphs if locked).
     pub fn reset_graph_view(&mut self, graph_id: usize) {
+        let is_fft = self
+            .graphs
+            .iter()
+            .find(|g| g.id == graph_id)
+            .is_some_and(|g| g.show_fft);
         let lock_x = self.lock_x_axes;
         let lock_y = self.lock_y_axes;
         for g in &mut self.graphs {
-            if g.id == graph_id || lock_x {
-                g.view_x = None;
-            }
-            if g.id == graph_id || lock_y {
-                g.view_y = None;
+            if is_fft {
+                if g.id == graph_id || (lock_x && g.show_fft) {
+                    g.fft_view_x = None;
+                }
+                if g.id == graph_id || (lock_y && g.show_fft) {
+                    g.fft_view_y = None;
+                }
+            } else {
+                if g.id == graph_id || lock_x {
+                    g.view_x = None;
+                }
+                if g.id == graph_id || lock_y {
+                    g.view_y = None;
+                }
             }
         }
     }
@@ -1041,7 +1119,7 @@ impl Session {
             };
 
         for s in &self.sensors {
-            if !s.connected {
+            if !self.sensor_is_plottable(s) {
                 continue;
             }
             for m in &s.measurements {
@@ -1105,7 +1183,19 @@ impl Session {
     }
 
     /// Recompile any custom function and calculated column expressions after deserialization.
+    ///
+    /// Also recovers missing offline sensor metadata if recorded runs reference sensor IDs that
+    /// were previously removed on disconnect before saving.
     pub fn recompile_expressions(&mut self) {
+        self.recover_missing_sensors_from_runs();
+
+        // Normalize legacy raw unit tags (e.g. `"degps"` saved in older projects) to pretty units.
+        for s in &mut self.sensors {
+            for m in &mut s.measurements {
+                m.unit = normalize_unit(&m.unit);
+            }
+        }
+
         self.compiled_customs.clear();
         for s in &self.sensors {
             if let Some(formula) = &s.custom_formula
@@ -1125,6 +1215,72 @@ impl Session {
         self.next_color_index = self.sensors.len();
         self.next_calc_id = self.calculated_columns.len() + 1;
         self.rebuild_quantities();
+    }
+
+    fn recover_missing_sensors_from_runs(&mut self) {
+        // Group observed measurement names by sensor ID using `rsplit_once(':')` so BLE MAC
+        // addresses like `E4:E1:12:6C:75:80:Force` split cleanly into `(id, "Force")`.
+        let mut by_sensor: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for run in &self.runs {
+            for sample in &run.samples {
+                for key in sample.values.keys() {
+                    if let Some((sid, meas)) = key.rsplit_once(':')
+                        && !sid.is_empty()
+                        && !meas.is_empty()
+                    {
+                        let list = by_sensor.entry(sid.to_string()).or_default();
+                        if !list.iter().any(|m| m == meas) {
+                            list.push(meas.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        for (sid, meas_names) in by_sensor {
+            if let Some(existing) = self.sensors.iter_mut().find(|s| s.id == sid) {
+                for mname in meas_names {
+                    if !existing.measurements.iter().any(|m| m.name == mname) {
+                        existing
+                            .measurements
+                            .push(MeasurementSpec::new(&mname, infer_default_unit(&mname)));
+                    }
+                }
+                continue;
+            }
+
+            let primary = meas_names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Sensor".into());
+            let measurements = meas_names
+                .into_iter()
+                .map(|m| {
+                    let u = infer_default_unit(&m);
+                    MeasurementSpec::new(m, u)
+                })
+                .collect();
+            self.sensors.push(SensorState {
+                id: sid.clone(),
+                address: sid,
+                name: format!("{primary} (Saved)"),
+                serial: String::new(),
+                connected: false,
+                connecting: false,
+                simulated: false,
+                sim_type: None,
+                sim_variant: 0,
+                node_kind: NodeKind::Standard,
+                color_index: self.sensors.len(),
+                custom_color: None,
+                battery_level: None,
+                inverted: false,
+                pending_zero: false,
+                zero_offsets: HashMap::new(),
+                custom_formula: None,
+                measurements,
+            });
+        }
     }
 
     /// Build all visible [`PlotSeries`] for a given `graph_id` across all visible runs.
@@ -1189,9 +1345,13 @@ impl Session {
                 continue;
             }
 
-            // Standard sensor series.
+            // Standard sensor series (include disconnected sensors that have recorded data).
             for sid in &g.selected_sensor_ids {
-                let Some(sensor) = self.sensors.iter().find(|s| &s.id == sid && s.connected) else {
+                let Some(sensor) = self
+                    .sensors
+                    .iter()
+                    .find(|s| &s.id == sid && self.sensor_is_plottable(s))
+                else {
                     continue;
                 };
                 let (y_map, was_derived) =
@@ -1498,6 +1658,106 @@ fn is_acceleration_like(name: &str) -> bool {
     name.to_lowercase().contains("accel")
 }
 
+fn normalize_unit(raw: &str) -> String {
+    match raw {
+        "DegC" => "°C".into(),
+        "DegF" => "°F".into(),
+        "mps" => "m/s".into(),
+        "ms2" => "m/s²".into(),
+        "radps" => "rad/s".into(),
+        "radps2" => "rad/s²".into(),
+        "degps" => "°/s".into(),
+        "degps2" => "°/s²".into(),
+        "deg" | "Deg" => "°".into(),
+        "uT" => "µT".into(),
+        "percent" => "%".into(),
+        "Unitless" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Format a raw PASCO quantity/measurement key into a clean, readable display name with explicit
+/// `X` / `Y` / `Z` axis suffixes (e.g. `"Accelerationx"` -> `"Acceleration X"`,
+/// `"AngularVelocityz"` -> `"Angular Velocity Z"`).
+#[must_use]
+pub fn format_quantity_name(key: &str) -> String {
+    match key {
+        "time" => "Time".into(),
+        "Accelerationx" => "Acceleration X".into(),
+        "Accelerationy" => "Acceleration Y".into(),
+        "Accelerationz" => "Acceleration Z".into(),
+        "AccelerationResultant" => "Acceleration Resultant".into(),
+        "AngularVelocity" => "Angular Velocity".into(),
+        "AngularVelocityx" => "Angular Velocity X".into(),
+        "AngularVelocityy" => "Angular Velocity Y".into(),
+        "AngularVelocityz" => "Angular Velocity Z".into(),
+        "MagneticFieldx" => "Magnetic Field X".into(),
+        "MagneticFieldy" => "Magnetic Field Y".into(),
+        "MagneticFieldz" => "Magnetic Field Z".into(),
+        "MagneticFieldResultant" => "Magnetic Field Resultant".into(),
+        other => {
+            if let Some(prefix) = other.strip_suffix("Resultant")
+                && !prefix.is_empty()
+            {
+                return format!("{prefix} Resultant");
+            }
+            let bytes = other.as_bytes();
+            if bytes.len() >= 4
+                && matches!(bytes[bytes.len() - 1], b'x' | b'y' | b'z')
+                && bytes[bytes.len() - 2].is_ascii_lowercase()
+                && bytes[0].is_ascii_uppercase()
+            {
+                let axis = (bytes[bytes.len() - 1] as char).to_ascii_uppercase();
+                let stem = &other[..other.len() - 1];
+                return format!("{stem} {axis}");
+            }
+            other.to_string()
+        }
+    }
+}
+
+/// Format a quantity key plus unit (e.g. `"Acceleration X (m/s²)"`).
+#[must_use]
+pub fn format_quantity_label(key: &str, unit: &str) -> String {
+    let display = format_quantity_name(key);
+    if unit.is_empty() {
+        display
+    } else {
+        format!("{display} ({unit})")
+    }
+}
+
+fn infer_default_unit(measurement: &str) -> &'static str {
+    let lower = measurement.to_lowercase();
+    if lower.contains("force") {
+        "N"
+    } else if lower.contains("distance") || lower.contains("position") || lower.contains("disp") {
+        "m"
+    } else if lower.contains("angularvelocity") {
+        "rad/s"
+    } else if lower.contains("velocity") || lower.contains("speed") {
+        "m/s"
+    } else if lower.contains("accel") {
+        "m/s²"
+    } else if lower.contains("temp") {
+        "°C"
+    } else if lower.contains("volt") {
+        "V"
+    } else if lower.contains("curr") {
+        "A"
+    } else if lower.contains("press") {
+        "kPa"
+    } else if lower.contains("mag") {
+        "mT"
+    } else if lower.contains("light") || lower.contains("illum") {
+        "lx"
+    } else if lower.contains("humid") {
+        "%"
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,5 +1820,124 @@ mod tests {
         m3.insert(format!("{sid}:Force"), 4.0);
         assert!(s.ingest_sample(0.75, m3));
         assert!(!s.recording);
+    }
+
+    #[test]
+    fn fft_view_bounds_are_independent_of_time_domain_view() {
+        let mut s = Session::new();
+        let g1 = s.graphs[0].id;
+        let g2 = s.add_graph().unwrap();
+        s.lock_x_axes = true;
+        s.lock_y_axes = false;
+
+        // Set normal time-domain view on g1 (syncs X to g2 because lock_x_axes = true).
+        s.set_graph_view(g1, Some((1.0, 4.0)), Some((-2.0, 2.0)));
+        assert_eq!(s.graphs[0].view_x, Some((1.0, 4.0)));
+        assert_eq!(s.graphs[1].view_x, Some((1.0, 4.0)));
+
+        // Switch g1 to FFT mode and zoom FFT axes; time-domain bounds stay untouched,
+        // and non-FFT g2 does not get overwritten by FFT frequency bounds.
+        s.graphs[0].show_fft = true;
+        s.set_graph_view(g1, Some((0.0, 5.0)), Some((0.0, 0.8)));
+        assert_eq!(s.graphs[0].fft_view_x, Some((0.0, 5.0)));
+        assert_eq!(s.graphs[0].fft_view_y, Some((0.0, 0.8)));
+        assert_eq!(s.graphs[0].view_x, Some((1.0, 4.0)));
+        assert_eq!(s.graphs[1].fft_view_x, None);
+
+        // If g2 is also in FFT mode, locked X syncs FFT frequency bounds between them.
+        s.graphs[1].show_fft = true;
+        s.set_graph_view(g1, Some((0.5, 3.0)), None);
+        assert_eq!(s.graphs[0].fft_view_x, Some((0.5, 3.0)));
+        assert_eq!(s.graphs[1].fft_view_x, Some((0.5, 3.0)));
+
+        // Resetting FFT graph resets only FFT bounds, preserving normal view_x/view_y.
+        s.reset_graph_view(g1);
+        assert_eq!(s.graphs[0].fft_view_x, None);
+        assert_eq!(s.graphs[0].fft_view_y, None);
+        assert_eq!(s.graphs[1].fft_view_x, None);
+        assert_eq!(s.graphs[0].view_x, Some((1.0, 4.0)));
+
+        // Reset all clears both normal and FFT bounds.
+        s.set_graph_view(g1, Some((0.2, 2.5)), Some((0.0, 1.0)));
+        s.reset_all_views();
+        assert_eq!(s.graphs[0].view_x, None);
+        assert_eq!(s.graphs[0].view_y, None);
+        assert_eq!(s.graphs[0].fft_view_x, None);
+        assert_eq!(s.graphs[0].fft_view_y, None);
+        assert_eq!(g2, s.graphs[1].id);
+    }
+
+    #[test]
+    fn disconnected_sensor_preserves_recorded_graphs_and_recovers_from_saved_runs() {
+        let mut s = Session::new();
+        let addr = "E4:E1:12:6C:75:80".to_string();
+        s.upsert_connected_sensor(SensorState {
+            id: addr.clone(),
+            address: addr.clone(),
+            name: "Force Accel 107-968".into(),
+            serial: "107-968".into(),
+            connected: true,
+            connecting: false,
+            simulated: false,
+            sim_type: None,
+            sim_variant: 0,
+            node_kind: NodeKind::Standard,
+            color_index: 0,
+            custom_color: None,
+            battery_level: Some(85),
+            inverted: false,
+            pending_zero: false,
+            zero_offsets: HashMap::new(),
+            custom_formula: None,
+            measurements: vec![MeasurementSpec::new("Force", "N")],
+        });
+        let mut vals = HashMap::new();
+        vals.insert(format!("{addr}:Force"), -3.52);
+        s.ingest_sample(0.0, vals.clone());
+        s.ingest_sample(0.1, vals);
+
+        // Disconnecting a sensor with recorded samples keeps it plottable on graphs!
+        s.mark_sensor_disconnected(&addr);
+        assert_eq!(s.connected_count(), 0);
+        assert_eq!(s.sensors.len(), 1);
+        assert!(!s.sensors[0].connected);
+        let series = s.series_for_graph(1);
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 2);
+
+        // Simulate loading an older .pascoplot file saved with `"sensors": []` and `y_quantity: "time"`
+        s.sensors.clear();
+        s.graphs[0].y_quantity = "time".into();
+        s.graphs[0].selected_sensor_ids.clear();
+        s.recompile_expressions();
+        assert_eq!(s.sensors.len(), 1);
+        assert_eq!(s.sensors[0].id, addr);
+        assert_eq!(s.quantity_unit("Force"), "N");
+        assert_eq!(s.graphs[0].y_quantity, "Force");
+        assert_eq!(s.series_for_graph(1).len(), 1);
+    }
+
+    #[test]
+    fn quantity_display_names_and_unit_normalization_are_clear() {
+        assert_eq!(format_quantity_name("time"), "Time");
+        assert_eq!(format_quantity_name("Accelerationx"), "Acceleration X");
+        assert_eq!(format_quantity_name("Accelerationy"), "Acceleration Y");
+        assert_eq!(format_quantity_name("Accelerationz"), "Acceleration Z");
+        assert_eq!(
+            format_quantity_name("AccelerationResultant"),
+            "Acceleration Resultant"
+        );
+        assert_eq!(
+            format_quantity_name("AngularVelocityx"),
+            "Angular Velocity X"
+        );
+        assert_eq!(
+            format_quantity_name("AngularVelocityz"),
+            "Angular Velocity Z"
+        );
+        assert_eq!(
+            format_quantity_label("AngularVelocityz", &normalize_unit("degps")),
+            "Angular Velocity Z (°/s)"
+        );
     }
 }

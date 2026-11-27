@@ -2,7 +2,7 @@
 //! columns, triggers/auto-stop, sensor options, shortcuts overlay, and quit confirmation.
 
 use egui::{Align2, Context, RichText, Stroke, Vec2, Window};
-use pascoplot_core::{MathExpr, Session, SimSensorKind, TriggerEdge};
+use pascoplot_core::{MathExpr, Session, SimSensorKind, TriggerEdge, format_quantity_name};
 
 use crate::theme::{AppTheme, parse_hex_color, to_hex};
 
@@ -36,6 +36,13 @@ pub struct DialogState {
 
     pub show_shortcuts: bool,
     pub show_quit_confirm: bool,
+
+    // Previous-frame open flags so text-input modals auto-focus their first field cleanly on open
+    // without capturing the opening shortcut keystroke (`I`, `Y`, `K`, `C`).
+    was_by_id_open: bool,
+    was_custom_func_open: bool,
+    was_calc_col_open: bool,
+    was_options_open: bool,
 }
 
 impl DialogState {
@@ -90,8 +97,16 @@ pub fn show_dialogs(
         state.options_sensor_id = None;
         state.show_shortcuts = false;
         state.show_quit_confirm = false;
+        state.was_by_id_open = false;
+        state.was_custom_func_open = false;
+        state.was_calc_col_open = false;
+        state.was_options_open = false;
         return actions;
     }
+
+    let by_id_just_opened = state.show_by_id && !state.was_by_id_open;
+    let calc_col_just_opened = state.show_calc_col && !state.was_calc_col_open;
+    let options_just_opened = state.options_sensor_id.is_some() && !state.was_options_open;
 
     // 1. Connect by 6-digit ID
     if state.show_by_id {
@@ -105,6 +120,10 @@ pub fn show_dialogs(
                 ui.label("Enter the 6-digit ID printed on the sensor (e.g. 055-808):");
                 ui.add_space(6.0);
                 let resp = ui.text_edit_singleline(&mut state.serial_input);
+                if by_id_just_opened {
+                    resp.request_focus();
+                    ctx.request_repaint();
+                }
                 let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -214,7 +233,8 @@ pub fn show_dialogs(
         }
     }
 
-    // 3. TI-84 Custom Function Sensor
+    // 3. TI-84 Custom Function Sensor (computed after `show_sim` so `M` -> `C` also auto-focuses)
+    let custom_func_just_opened = state.show_custom_func && !state.was_custom_func_open;
     if state.show_custom_func {
         let mut open = true;
         Window::new("Add TI-84 Custom Function Sensor")
@@ -226,11 +246,15 @@ pub fn show_dialogs(
                 ui.label(
                     "Formula in x or t (supports implicit multiplication, e.g. 5e^(-0.3x)cos(3x)):",
                 );
-                ui.add(
+                let formula_resp = ui.add(
                     egui::TextEdit::singleline(&mut state.custom_formula)
                         .desired_width(320.0)
                         .font(egui::TextStyle::Monospace),
                 );
+                if custom_func_just_opened {
+                    formula_resp.request_focus();
+                    ctx.request_repaint();
+                }
                 ui.horizontal(|ui| {
                     ui.label("Quantity:");
                     ui.add(egui::TextEdit::singleline(&mut state.custom_qty).desired_width(110.0));
@@ -314,7 +338,12 @@ pub fn show_dialogs(
 
                 ui.horizontal(|ui| {
                     ui.label("Name:");
-                    ui.add(egui::TextEdit::singleline(&mut state.calc_name).desired_width(130.0));
+                    let name_resp = ui
+                        .add(egui::TextEdit::singleline(&mut state.calc_name).desired_width(130.0));
+                    if calc_col_just_opened {
+                        name_resp.request_focus();
+                        ctx.request_repaint();
+                    }
                     ui.label("Unit:");
                     ui.add(egui::TextEdit::singleline(&mut state.calc_unit).desired_width(60.0));
                 });
@@ -406,14 +435,15 @@ pub fn show_dialogs(
                     ui.horizontal(|ui| {
                         ui.label("Measurement:");
                         egui::ComboBox::from_id_salt("trigger_meas")
-                            .selected_text(&session.trigger.measurement)
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selected_text(format_quantity_name(&session.trigger.measurement))
                             .show_ui(ui, |ui| {
                                 for q in &session.quantities {
                                     if q.key != "time" && !q.is_calculated {
                                         ui.selectable_value(
                                             &mut session.trigger.measurement,
                                             q.key.clone(),
-                                            &q.key,
+                                            format_quantity_name(&q.key),
                                         );
                                     }
                                 }
@@ -486,7 +516,11 @@ pub fn show_dialogs(
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Name:");
-                    ui.text_edit_singleline(&mut state.options_name);
+                    let opt_resp = ui.text_edit_singleline(&mut state.options_name);
+                    if options_just_opened {
+                        opt_resp.request_focus();
+                        ctx.request_repaint();
+                    }
                 });
                 ui.add_space(6.0);
                 ui.label("Curve Color:");
@@ -564,10 +598,15 @@ pub fn show_dialogs(
                             ("Y", "Add TI-84 custom function sensor"),
                             ("K", "Open live calculated columns"),
                             ("T", "Toggle data table pane"),
+                            ("B / Ctrl+B", "Hide or show the Sensors sidebar"),
                             ("G", "Add synchronized graph (up to 4)"),
                             ("Esc", "Restore maximized pane to tile layout"),
                             ("P / R", "Switch between Pan and Range Select tools"),
                             ("0", "Reset all graph zoom/pan to auto-fit"),
+                            (
+                                "Ctrl + / - / 0",
+                                "Scale entire UI in, out, or reset to 100%",
+                            ),
                             ("F", "Generate 5 s of simulated data"),
                             ("C", "Clear active run data"),
                             ("E", "Export CSV"),
@@ -609,6 +648,11 @@ pub fn show_dialogs(
                 });
             });
     }
+
+    state.was_by_id_open = state.show_by_id;
+    state.was_custom_func_open = state.show_custom_func;
+    state.was_calc_col_open = state.show_calc_col;
+    state.was_options_open = state.options_sensor_id.is_some();
 
     actions
 }

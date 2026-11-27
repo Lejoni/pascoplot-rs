@@ -11,9 +11,13 @@ use pascoplot_ble::{BleCommand, BleEvent, BleService};
 use pascoplot_core::io::{
     export_csv, export_graph_png, export_graph_svg, import_csv, load_project, save_project,
 };
-use pascoplot_core::{InteractionMode, MAX_GRAPHS, NodeKind, SensorState, Session, SimSensorKind};
+use pascoplot_core::{
+    InteractionMode, MAX_GRAPHS, NodeKind, SensorState, Session, SimSensorKind,
+    format_quantity_label,
+};
 
-use crate::theme::{AppTheme, ThemePreference};
+use crate::settings::{MAX_PLOT_FONT_SCALE, MIN_PLOT_FONT_SCALE, UserSettings};
+use crate::theme::{AppTheme, ThemePreference, contrast_fg};
 use crate::ui::dialogs::{DialogState, show_dialogs};
 use crate::ui::node_drawer::{NodeDrawerState, show_node_drawer};
 use crate::ui::plot_canvas::PlotDragState;
@@ -60,6 +64,7 @@ pub struct PascoPlotApp {
     file_rx: mpsc::Receiver<FileDialogResult>,
 
     theme_pref: ThemePreference,
+    settings: UserSettings,
     theme: AppTheme,
     omarchy_theme: Option<AppTheme>,
     #[cfg(target_os = "linux")]
@@ -70,6 +75,7 @@ pub struct PascoPlotApp {
     drag_states: HashMap<usize, PlotDragState>,
     workspace: WorkspaceLayout,
     show_node_drawer: bool,
+    ble_log_path: Option<PathBuf>,
 
     sim_clock_start: Option<Instant>,
     sim_last_tick: Option<Instant>,
@@ -94,17 +100,29 @@ impl PascoPlotApp {
         #[cfg(not(target_os = "linux"))]
         let omarchy_theme: Option<AppTheme> = None;
 
-        let initial_theme = omarchy_theme.clone().unwrap_or_else(|| {
-            if cc.egui_ctx.style().visuals.dark_mode {
-                AppTheme::built_in_dark()
-            } else {
-                AppTheme::built_in_light()
-            }
-        });
+        let settings = UserSettings::load();
+        cc.egui_ctx.set_zoom_factor(settings.ui_zoom);
+
+        let initial_theme = match settings.theme_pref {
+            ThemePreference::Dark => AppTheme::built_in_dark(),
+            ThemePreference::Light => AppTheme::built_in_light(),
+            ThemePreference::Auto => omarchy_theme.clone().unwrap_or_else(|| {
+                if cc.egui_ctx.style().visuals.dark_mode {
+                    AppTheme::built_in_dark()
+                } else {
+                    AppTheme::built_in_light()
+                }
+            }),
+        };
         initial_theme.apply_to_egui(&cc.egui_ctx);
 
         let ble = match BleService::start(Arc::clone(&wakeup)) {
-            Ok(svc) => Some(svc),
+            Ok(svc) => {
+                if settings.ble_logging {
+                    svc.send(BleCommand::SetLogging { enabled: true });
+                }
+                Some(svc)
+            }
             Err(e) => {
                 tracing::warn!("BLE runtime unavailable: {e}");
                 None
@@ -142,7 +160,8 @@ impl PascoPlotApp {
             wakeup,
             file_tx,
             file_rx,
-            theme_pref: ThemePreference::Auto,
+            theme_pref: settings.theme_pref,
+            settings,
             theme: initial_theme,
             omarchy_theme,
             #[cfg(target_os = "linux")]
@@ -152,6 +171,7 @@ impl PascoPlotApp {
             drag_states: HashMap::new(),
             workspace,
             show_node_drawer: true,
+            ble_log_path: None,
             sim_clock_start: None,
             sim_last_tick: None,
             sim_time_offset: 0.0,
@@ -193,6 +213,23 @@ impl PascoPlotApp {
         }
     }
 
+    fn sync_user_settings(&mut self, ctx: &Context) {
+        let mut changed = false;
+        let current_zoom = ctx.zoom_factor();
+        if (current_zoom - self.settings.ui_zoom).abs() > 0.005 {
+            self.settings.ui_zoom = current_zoom;
+            changed = true;
+        }
+        if self.settings.theme_pref != self.theme_pref {
+            self.settings.theme_pref = self.theme_pref;
+            changed = true;
+        }
+        if changed {
+            self.settings = self.settings.clone().sanitized();
+            self.settings.save();
+        }
+    }
+
     fn drain_ble_events(&mut self) {
         let events = match &mut self.ble {
             Some(ble) => ble.drain_events(),
@@ -203,6 +240,21 @@ impl PascoPlotApp {
             match evt {
                 BleEvent::ScanFinished(found) => {
                     self.session.scanning = false;
+                    // Drop stale unconnected discovered BLE cards from earlier scans, while
+                    // preserving any disconnected sensor that still owns recorded data.
+                    let keep_ids: Vec<String> = self
+                        .session
+                        .sensors
+                        .iter()
+                        .filter(|s| {
+                            s.connected
+                                || s.connecting
+                                || s.simulated
+                                || self.session.sensor_has_recorded_data(&s.id)
+                        })
+                        .map(|s| s.id.clone())
+                        .collect();
+                    self.session.sensors.retain(|s| keep_ids.contains(&s.id));
                     if found.is_empty() {
                         self.session.status_message = "No PASCO sensors found nearby".into();
                     } else {
@@ -252,9 +304,14 @@ impl PascoPlotApp {
                         Some(format!("Could not connect to {name}: {error}"));
                 }
                 BleEvent::Disconnected { id } => {
-                    self.session.remove_sensor(&id);
+                    self.session.mark_sensor_disconnected(&id);
                     if self.session.connected_count() == 0 && self.session.recording {
                         self.stop_recording();
+                    }
+                }
+                BleEvent::BatteryLevel { id, percent } => {
+                    if let Some(s) = self.session.sensors.iter_mut().find(|s| s.id == id) {
+                        s.battery_level = Some(percent);
                     }
                 }
                 BleEvent::SampleBatch { elapsed_s, values } => {
@@ -262,6 +319,25 @@ impl PascoPlotApp {
                         self.send_ble(BleCommand::StopRecording);
                         self.sim_clock_start = None;
                     }
+                }
+                BleEvent::LoggingState { enabled, path } => {
+                    self.ble_log_path = path.clone();
+                    if self.settings.ble_logging != enabled {
+                        self.settings.ble_logging = enabled;
+                        self.settings.save();
+                    }
+                    self.session.status_message = if enabled {
+                        if let Some(p) = path {
+                            format!(
+                                "BLE logging ON ({})",
+                                p.file_name().and_then(|s| s.to_str()).unwrap_or("log")
+                            )
+                        } else {
+                            "BLE logging ON".into()
+                        }
+                    } else {
+                        "BLE logging OFF".into()
+                    };
                 }
                 BleEvent::Error(msg) => {
                     self.session.error_message = Some(msg);
@@ -303,11 +379,93 @@ impl PascoPlotApp {
             self.sim_clock_start = Some(Instant::now());
             self.sim_last_tick = None;
             if self.session.real_ble_count() > 0 {
+                let active_measurements = self.compute_active_ble_measurements();
                 self.send_ble(BleCommand::StartRecording {
                     rate_hz: self.session.sample_rate_hz,
+                    active_measurements,
                 });
             }
         }
+    }
+
+    /// Determine which native measurements each connected BLE sensor needs to poll so multi-channel
+    /// sensors (like Smart Cart's 4 channels or Force Accel's 3 channels) only poll channels used
+    /// by open graphs, triggers, or calculated columns—even when the Data Table is open.
+    fn compute_active_ble_measurements(&self) -> HashMap<String, Vec<String>> {
+        let mut map = HashMap::new();
+
+        let any_calc_plotted = self.session.graphs.iter().any(|g| {
+            self.session
+                .calculated_columns
+                .iter()
+                .any(|c| c.name == g.y_quantity || c.name == g.x_quantity)
+        });
+        if any_calc_plotted {
+            return map;
+        }
+
+        for s in &self.session.sensors {
+            if !s.connected || s.simulated {
+                continue;
+            }
+            let mut needed: Vec<String> = Vec::new();
+            let mut push_qty = |qty: &str| {
+                if qty == "time" {
+                    return;
+                }
+                if s.measurements.iter().any(|m| m.name == qty) {
+                    if !needed.iter().any(|n| n == qty) {
+                        needed.push(qty.to_string());
+                    }
+                    return;
+                }
+                // Derived Velocity / Acceleration requires the sensor's position/distance channel.
+                if (qty == "Velocity" || qty == "Acceleration")
+                    && let Some(pos_m) = s.measurements.iter().find(|m| {
+                        let l = m.name.to_lowercase();
+                        l.contains("position")
+                            || l.contains("distance")
+                            || l.contains("displacement")
+                    })
+                    && !needed.iter().any(|n| n == &pos_m.name)
+                {
+                    needed.push(pos_m.name.clone());
+                }
+            };
+
+            for g in &self.session.graphs {
+                if g.selected_sensor_ids.iter().any(|id| id == &s.id) {
+                    push_qty(&g.y_quantity);
+                }
+                push_qty(&g.x_quantity);
+            }
+
+            if self.session.trigger.start_trigger_enabled {
+                let trig_matches = self
+                    .session
+                    .trigger
+                    .source_sensor_id
+                    .as_deref()
+                    .is_none_or(|sid| sid == s.id);
+                if trig_matches {
+                    push_qty(&self.session.trigger.measurement);
+                }
+            }
+
+            if !needed.is_empty() {
+                map.insert(s.id.clone(), needed);
+            }
+        }
+        map
+    }
+
+    fn set_ble_logging(&mut self, enabled: bool) {
+        self.settings.ble_logging = enabled;
+        self.settings.save();
+        if !enabled {
+            self.ble_log_path = None;
+        }
+        self.send_ble(BleCommand::SetLogging { enabled });
     }
 
     fn stop_recording(&mut self) {
@@ -315,6 +473,17 @@ impl PascoPlotApp {
         self.sim_clock_start = None;
         self.sim_last_tick = None;
         self.send_ble(BleCommand::StopRecording);
+    }
+
+    fn open_trigger_dialog(&mut self) {
+        self.dialogs.auto_stop_enabled = self.session.trigger.auto_stop_secs.is_some();
+        self.dialogs.auto_stop_secs = self.session.trigger.auto_stop_secs.unwrap_or(5.0);
+        self.dialogs.show_trigger = true;
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.settings.show_sidebar = !self.settings.show_sidebar;
+        self.settings.save();
     }
 
     fn trigger_scan(&mut self) {
@@ -382,7 +551,7 @@ impl PascoPlotApp {
                     path,
                 } => {
                     let ext = if as_png { "png" } else { "svg" };
-                    let style = self.theme.to_export_style();
+                    let style = self.theme.to_export_style(self.settings.plot_font_scale);
                     let out = if as_png {
                         export_graph_png(&self.session, graph_id, &path, 1280, 720, &style)
                     } else {
@@ -487,50 +656,56 @@ impl PascoPlotApp {
             return;
         }
         ctx.input(|i| {
-            if i.key_pressed(Key::Space) {
+            let no_mods = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
+            if i.key_pressed(Key::Space) && no_mods {
                 self.toggle_recording();
-            } else if i.key_pressed(Key::S) && !i.modifiers.ctrl {
+            } else if i.key_pressed(Key::S) && no_mods {
                 self.trigger_scan();
-            } else if i.key_pressed(Key::I) {
+            } else if i.key_pressed(Key::I) && no_mods {
                 self.dialogs.show_by_id = true;
-            } else if i.key_pressed(Key::M) {
+            } else if i.key_pressed(Key::M) && no_mods {
                 self.dialogs.show_sim = true;
                 self.dialogs.sim_just_opened = true;
-            } else if i.key_pressed(Key::Y) {
+            } else if i.key_pressed(Key::Y) && no_mods {
                 self.dialogs.show_custom_func = true;
                 if self.dialogs.custom_formula.is_empty() {
                     self.dialogs.custom_formula = "0.2 + 2.4x - 0.4x^2".into();
                     self.dialogs.custom_qty = "Distance".into();
                     self.dialogs.custom_unit = "m".into();
                 }
-            } else if i.key_pressed(Key::K) {
+            } else if i.key_pressed(Key::K) && no_mods {
                 self.dialogs.show_calc_col = true;
-            } else if i.key_pressed(Key::T) {
+            } else if i.key_pressed(Key::T) && no_mods {
                 self.workspace.toggle_data_table();
-            } else if i.key_pressed(Key::G) && self.session.graphs.len() < MAX_GRAPHS {
+            } else if i.key_pressed(Key::B)
+                && (no_mods || ((i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt))
+            {
+                self.toggle_sidebar();
+            } else if i.key_pressed(Key::G) && no_mods && self.session.graphs.len() < MAX_GRAPHS {
                 if let Some(gid) = self.session.add_graph() {
                     self.workspace.add_pane(WorkspacePane::Graph(gid));
                     self.workspace.maximized = None;
                 }
             } else if i.key_pressed(Key::Escape) && self.workspace.maximized.is_some() {
                 self.workspace.maximized = None;
-            } else if i.key_pressed(Key::P) {
+            } else if i.key_pressed(Key::P) && no_mods {
                 self.session.interaction_mode = InteractionMode::Pan;
-            } else if i.key_pressed(Key::R) {
+            } else if i.key_pressed(Key::R) && no_mods {
                 self.session.interaction_mode = InteractionMode::Range;
-            } else if i.key_pressed(Key::Num0) {
+            } else if i.key_pressed(Key::Num0) && no_mods {
                 self.session.reset_all_views();
-            } else if i.key_pressed(Key::F) {
+            } else if i.key_pressed(Key::F) && no_mods {
                 self.session.fast_forward_simulation(5.0);
-            } else if i.key_pressed(Key::C) {
+            } else if i.key_pressed(Key::C) && no_mods {
                 self.session.clear_active_run();
-            } else if i.key_pressed(Key::E) {
+            } else if i.key_pressed(Key::E) && no_mods {
                 self.export_csv_dialog();
-            } else if i.key_pressed(Key::Questionmark)
-                || (i.key_pressed(Key::Slash) && i.modifiers.shift)
+            } else if (i.key_pressed(Key::Questionmark)
+                || (i.key_pressed(Key::Slash) && i.modifiers.shift))
+                && no_mods
             {
                 self.dialogs.show_shortcuts = !self.dialogs.show_shortcuts;
-            } else if i.key_pressed(Key::Q) {
+            } else if i.key_pressed(Key::Q) && no_mods {
                 if self.session.dirty {
                     self.dialogs.show_quit_confirm = true;
                 } else {
@@ -544,6 +719,7 @@ impl PascoPlotApp {
 impl eframe::App for PascoPlotApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_theme(ctx);
+        self.sync_user_settings(ctx);
         self.drain_ble_events();
         self.drain_file_dialogs();
         self.tick_simulation(ctx);
@@ -582,6 +758,16 @@ impl eframe::App for PascoPlotApp {
                             theme.corner_radius,
                         );
                     }
+                    if self.settings.ble_logging {
+                        ui.separator();
+                        badge_pill(
+                            ui,
+                            "BLE Log",
+                            theme.green,
+                            theme.green.linear_multiply(0.16),
+                            theme.corner_radius,
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("t = {:.2} s", self.session.elapsed_time()))
@@ -594,39 +780,145 @@ impl eframe::App for PascoPlotApp {
             });
 
         // Left Sidebar: Top actions, scrollable Sensor cards in middle, pinned Recording controls at bottom.
-        SidePanel::left("sidebar")
-            .exact_width(296.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme.sidebar)
-                    .stroke(egui::Stroke::new(1.0_f32, theme.border))
-                    .inner_margin(egui::Margin::same(12)),
-            )
-            .show(ctx, |ui| {
-                // Pinned top controls
-                TopBottomPanel::top("sidebar_top")
-                    .frame(egui::Frame::NONE)
-                    .show_separator_line(false)
-                    .show_inside(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Sensors")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(theme.foreground),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let cnt = self.session.connected_count();
-                                    ui.label(
-                                        RichText::new(format!("{cnt} connected")).size(12.0).color(
-                                            if cnt > 0 { theme.green } else { theme.muted },
-                                        ),
-                                    );
-                                },
-                            );
-                        });
+        // Hidden via `B` / `Ctrl+B` or the `«` button to give graphs 100% full width.
+        if self.settings.show_sidebar {
+            SidePanel::left("sidebar")
+                .exact_width(296.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme.sidebar)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.border))
+                        .inner_margin(egui::Margin::same(12)),
+                )
+                .show(ctx, |ui| {
+                    // Keep all nested panels strictly within the 296px sidebar width so long
+                    // error strings or sensor names can never expand the sidebar into the workspace.
+                    ui.set_max_width(ui.available_width());
+                    // Pinned top controls
+                    TopBottomPanel::top("sidebar_top")
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Sensors")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(theme.foreground),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("«")
+                                            .on_hover_text("Hide Sensors sidebar (B)")
+                                            .clicked()
+                                        {
+                                            self.toggle_sidebar();
+                                        }
+                                        let log_btn_text = if self.settings.ble_logging {
+                                            RichText::new("● Log").size(11.5).color(theme.green)
+                                        } else {
+                                            RichText::new("Log").size(11.5).color(theme.muted)
+                                        };
+                                        ui.menu_button(log_btn_text, |ui| {
+                                            ui.set_min_width(270.0);
+                                            ui.label(
+                                                RichText::new("BLE Diagnostic Logging")
+                                                    .strong()
+                                                    .size(12.5)
+                                                    .color(theme.foreground),
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Logs GATT services, battery probes, sample latency/Hz, keepalives & disconnects.",
+                                                )
+                                                .size(11.0)
+                                                .color(theme.muted),
+                                            );
+                                            ui.add_space(6.0);
+                                            let active = self.settings.ble_logging;
+                                            let toggle_lbl = if active {
+                                                "Logging: ON (click to stop)"
+                                            } else {
+                                                "Logging: OFF (click to start)"
+                                            };
+                                            if toggle_button(ui, &theme, toggle_lbl, active)
+                                                .clicked()
+                                            {
+                                                self.set_ble_logging(!active);
+                                            }
+
+                                            let display_path = self.ble_log_path.clone().or_else(
+                                                || {
+                                                    self.ble
+                                                        .as_ref()
+                                                        .and_then(BleService::current_log_path)
+                                                },
+                                            );
+                                            let folder_path = display_path
+                                                .as_ref()
+                                                .and_then(|p| p.parent().map(PathBuf::from))
+                                                .or_else(BleService::default_log_dir);
+
+                                            ui.add_space(6.0);
+                                            if let Some(p) = &display_path {
+                                                ui.label(
+                                                    RichText::new("Active log file:")
+                                                        .size(11.0)
+                                                        .color(theme.muted),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(p.display().to_string())
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(theme.foreground),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            } else if let Some(dir) = &folder_path {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Saved in: {}",
+                                                        dir.display()
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(theme.muted),
+                                                );
+                                            }
+
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if let Some(p) = &display_path
+                                                    && ui.small_button("Copy Path").clicked()
+                                                {
+                                                    ui.ctx().copy_text(p.display().to_string());
+                                                    self.session.status_message =
+                                                        "Copied BLE log path".into();
+                                                }
+                                                if let Some(dir) = &folder_path
+                                                    && ui.small_button("Open Folder").clicked()
+                                                {
+                                                    let _ = std::fs::create_dir_all(dir);
+                                                    open_folder_in_file_manager(dir);
+                                                }
+                                            });
+                                        });
+                                        let cnt = self.session.connected_count();
+                                        ui.label(
+                                            RichText::new(format!("{cnt} connected"))
+                                                .size(12.0)
+                                                .color(if cnt > 0 {
+                                                    theme.green
+                                                } else {
+                                                    theme.muted
+                                                }),
+                                        );
+                                    },
+                                );
+                            });
                         ui.add_space(6.0);
 
                         ui.columns(2, |cols| {
@@ -666,7 +958,7 @@ impl eframe::App for PascoPlotApp {
                             self.dialogs.show_sim = true;
                         }
 
-                        // Inline error banner
+                        // Inline error banner (wrapped strictly inside sidebar width)
                         if let Some(err) = self.session.error_message.clone() {
                             ui.add_space(6.0);
                             egui::Frame::NONE
@@ -675,16 +967,31 @@ impl eframe::App for PascoPlotApp {
                                 .corner_radius(egui::CornerRadius::same(4))
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
+                                            RichText::new("Error")
+                                                .strong()
+                                                .size(12.0)
+                                                .color(theme.red),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    self.session.error_message = None;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
                                             RichText::new(err)
                                                 .size(12.0)
                                                 .color(theme.foreground),
-                                        );
-                                        if ui.small_button("×").clicked() {
-                                            self.session.error_message = None;
-                                        }
-                                    });
+                                        )
+                                        .wrap(),
+                                    );
                                 });
                         }
                         ui.add_space(8.0);
@@ -770,11 +1077,7 @@ impl eframe::App for PascoPlotApp {
                                 )
                                 .clicked()
                             {
-                                self.dialogs.auto_stop_enabled =
-                                    self.session.trigger.auto_stop_secs.is_some();
-                                self.dialogs.auto_stop_secs =
-                                    self.session.trigger.auto_stop_secs.unwrap_or(5.0);
-                                self.dialogs.show_trigger = true;
+                                self.open_trigger_dialog();
                             }
                         });
                         ui.add_space(4.0);
@@ -837,22 +1140,21 @@ impl eframe::App for PascoPlotApp {
                                     let accent =
                                         theme.series_color(s.color_index, s.custom_color.as_deref());
                                     sensor_card_frame(&theme, accent, s.connected).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("● {}", s.name))
-                                                    .strong()
-                                                    .size(13.0)
-                                                    .color(if s.connected {
-                                                        theme.foreground
-                                                    } else {
-                                                        theme.muted
-                                                    }),
-                                            );
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    let has_recorded = self
+                                                        .session
+                                                        .sensor_has_recorded_data(&s.id);
                                                     if s.connected {
-                                                        if ui.small_button("Remove").clicked() {
+                                                        let lbl = if s.simulated {
+                                                            "Remove"
+                                                        } else {
+                                                            "Disconnect"
+                                                        };
+                                                        if ui.small_button(lbl).clicked() {
                                                             if !s.simulated {
                                                                 self.send_ble(
                                                                     BleCommand::Disconnect {
@@ -861,8 +1163,13 @@ impl eframe::App for PascoPlotApp {
                                                                         ),
                                                                     },
                                                                 );
+                                                                self.session
+                                                                    .mark_sensor_disconnected(
+                                                                        &s.id,
+                                                                    );
+                                                            } else {
+                                                                self.session.remove_sensor(&s.id);
                                                             }
-                                                            self.session.remove_sensor(&s.id);
                                                         }
                                                     } else if s.connecting {
                                                         ui.label(
@@ -870,21 +1177,35 @@ impl eframe::App for PascoPlotApp {
                                                                 .size(11.0)
                                                                 .color(theme.muted),
                                                         );
-                                                    } else if ui.small_button("Connect").clicked() {
-                                                        if let Some(entry) = self
-                                                            .session
-                                                            .sensors
-                                                            .iter_mut()
-                                                            .find(|x| x.id == s.id)
+                                                    } else {
+                                                        if has_recorded
+                                                            && ui
+                                                                .small_button("×")
+                                                                .on_hover_text(
+                                                                    "Remove offline sensor",
+                                                                )
+                                                                .clicked()
                                                         {
-                                                            entry.connecting = true;
+                                                            self.session.remove_sensor(&s.id);
                                                         }
-                                                        self.session.status_message =
-                                                            format!("Connecting to {}...", s.name);
-                                                        self.send_ble(BleCommand::Connect {
-                                                            address: s.address.clone(),
-                                                            name: s.name.clone(),
-                                                        });
+                                                        if ui.small_button("Connect").clicked() {
+                                                            if let Some(entry) = self
+                                                                .session
+                                                                .sensors
+                                                                .iter_mut()
+                                                                .find(|x| x.id == s.id)
+                                                            {
+                                                                entry.connecting = true;
+                                                            }
+                                                            self.session.status_message = format!(
+                                                                "Connecting to {}...",
+                                                                s.name
+                                                            );
+                                                            self.send_ble(BleCommand::Connect {
+                                                                address: s.address.clone(),
+                                                                name: s.name.clone(),
+                                                            });
+                                                        }
                                                     }
 
                                                     if let Some(batt) = s.battery_level {
@@ -901,13 +1222,21 @@ impl eframe::App for PascoPlotApp {
                                                             theme.corner_radius,
                                                         );
                                                     }
-                                                    let tag = match (s.simulated, s.node_kind) {
-                                                        (true, _) => "Sim",
-                                                        (false, NodeKind::CodeNode) => "code.Node",
-                                                        (false, NodeKind::ControlNode) => {
+                                                    let tag = match (
+                                                        s.simulated,
+                                                        s.connected,
+                                                        has_recorded,
+                                                        s.node_kind,
+                                                    ) {
+                                                        (true, _, _, _) => "Sim",
+                                                        (false, false, true, _) => "Offline",
+                                                        (false, _, _, NodeKind::CodeNode) => {
+                                                            "code.Node"
+                                                        }
+                                                        (false, _, _, NodeKind::ControlNode) => {
                                                             "control.Node"
                                                         }
-                                                        (false, NodeKind::Standard) => "BLE",
+                                                        (false, _, _, NodeKind::Standard) => "BLE",
                                                     };
                                                     badge_pill(
                                                         ui,
@@ -915,6 +1244,30 @@ impl eframe::App for PascoPlotApp {
                                                         theme.muted,
                                                         theme.background,
                                                         theme.corner_radius,
+                                                    );
+
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(format!(
+                                                                        "● {}",
+                                                                        s.name
+                                                                    ))
+                                                                    .strong()
+                                                                    .size(13.0)
+                                                                    .color(if s.connected {
+                                                                        theme.foreground
+                                                                    } else {
+                                                                        theme.muted
+                                                                    }),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
                                                     );
                                                 },
                                             );
@@ -924,18 +1277,15 @@ impl eframe::App for PascoPlotApp {
                                             let desc: Vec<String> = s
                                                 .measurements
                                                 .iter()
-                                                .map(|m| {
-                                                    if m.unit.is_empty() {
-                                                        m.name.clone()
-                                                    } else {
-                                                        format!("{} ({})", m.name, m.unit)
-                                                    }
-                                                })
+                                                .map(|m| format_quantity_label(&m.name, &m.unit))
                                                 .collect();
-                                            ui.label(
-                                                RichText::new(desc.join(", "))
-                                                    .size(11.5)
-                                                    .color(theme.muted),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(desc.join(", "))
+                                                        .size(11.5)
+                                                        .color(theme.muted),
+                                                )
+                                                .wrap(),
                                             );
                                         }
 
@@ -992,7 +1342,8 @@ impl eframe::App for PascoPlotApp {
                                 }
                             });
                     });
-            });
+                });
+        }
 
         // Main Workspace: Top Toolbar, Multi-Run Bar, Node Drawer, Dynamic Tiling Workspace
         CentralPanel::default()
@@ -1004,6 +1355,54 @@ impl eframe::App for PascoPlotApp {
             .show(ctx, |ui| {
                 // Top toolbar
                 ui.horizontal_wrapped(|ui| {
+                    // When Sensors sidebar is hidden, surface compact Sensors + Record/Clear/Trigger (+5s) right here.
+                    if !self.settings.show_sidebar {
+                        if ui
+                            .button("» Sensors (B)")
+                            .on_hover_text("Show Sensors sidebar (B)")
+                            .clicked()
+                        {
+                            self.toggle_sidebar();
+                        }
+
+                        let (rec_lbl, rec_fill, rec_fg) = if self.session.recording {
+                            let lbl = if self.session.trigger.waiting_for_trigger {
+                                "Armed — Stop"
+                            } else {
+                                "Stop"
+                            };
+                            (lbl, theme.red, contrast_fg(theme.red))
+                        } else {
+                            ("Record", theme.accent, theme.accent_fg)
+                        };
+                        let rec_btn = egui::Button::new(
+                            RichText::new(rec_lbl).strong().size(12.5).color(rec_fg),
+                        )
+                        .fill(rec_fill)
+                        .stroke(egui::Stroke::NONE);
+                        if ui.add(rec_btn).clicked() {
+                            self.toggle_recording();
+                        }
+
+                        if self.session.simulated_count() > 0 && ui.button("+5 s").clicked() {
+                            self.session.fast_forward_simulation(5.0);
+                        }
+                        if ui.button("Clear").clicked() {
+                            self.session.clear_active_run();
+                        }
+                        let trig_lbl = if self.session.trigger.start_trigger_enabled
+                            || self.session.trigger.auto_stop_secs.is_some()
+                        {
+                            "Trigger *"
+                        } else {
+                            "Trigger"
+                        };
+                        if ui.button(trig_lbl).clicked() {
+                            self.open_trigger_dialog();
+                        }
+                        ui.separator();
+                    }
+
                     let g_cnt = self.session.graphs.len();
                     ui.label(
                         RichText::new(format!(
@@ -1085,6 +1484,81 @@ impl eframe::App for PascoPlotApp {
                         if ui.button("?").clicked() {
                             self.dialogs.show_shortcuts = !self.dialogs.show_shortcuts;
                         }
+                        let plot_pct = (self.settings.plot_font_scale * 100.0).round() as i32;
+                        let font_btn_label = if plot_pct == 100 {
+                            "Aa".to_string()
+                        } else {
+                            format!("Aa {plot_pct}%")
+                        };
+                        ui.menu_button(font_btn_label, |ui| {
+                            ui.set_min_width(240.0);
+                            ui.label(
+                                RichText::new("Data Text Size (Projector)")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(theme.foreground),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Scales graph axes, readouts, calculations, data table & exports without enlarging UI controls.",
+                                )
+                                .size(11.0)
+                                .color(theme.muted),
+                            );
+                            ui.add_space(4.0);
+                            let mut scale_changed = false;
+                            ui.horizontal(|ui| {
+                                for preset in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                                    let active =
+                                        (self.settings.plot_font_scale - preset).abs() < 0.02;
+                                    let lbl = format!("{}%", (preset * 100.0).round() as i32);
+                                    if toggle_button(ui, &theme, &lbl, active).clicked() {
+                                        self.settings.plot_font_scale = preset;
+                                        scale_changed = true;
+                                    }
+                                }
+                            });
+                            let mut pct = (self.settings.plot_font_scale * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut pct,
+                                        (MIN_PLOT_FONT_SCALE * 100.0)
+                                            ..=(MAX_PLOT_FONT_SCALE * 100.0),
+                                    )
+                                    .step_by(5.0)
+                                    .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                self.settings.plot_font_scale = pct / 100.0;
+                                scale_changed = true;
+                            }
+                            if scale_changed {
+                                self.settings = self.settings.clone().sanitized();
+                                self.settings.save();
+                            }
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Whole-UI Scale (Ctrl + / - / 0)")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(theme.foreground),
+                            );
+                            let cur_ui_pct = (ctx.zoom_factor() * 100.0).round() as i32;
+                            ui.horizontal(|ui| {
+                                if ui.button("−").clicked() {
+                                    egui::gui_zoom::zoom_out(ctx);
+                                }
+                                if ui.button(format!("{cur_ui_pct}%")).clicked() {
+                                    ctx.set_zoom_factor(1.0);
+                                }
+                                if ui.button("+").clicked() {
+                                    egui::gui_zoom::zoom_in(ctx);
+                                }
+                            });
+                        });
                         for pref in [
                             ThemePreference::Light,
                             ThemePreference::Dark,
@@ -1098,6 +1572,44 @@ impl eframe::App for PascoPlotApp {
                         }
                     });
                 });
+
+                // Inline error banner when the Sensors sidebar is hidden so errors remain visible
+                if !self.settings.show_sidebar
+                    && let Some(err) = self.session.error_message.clone()
+                {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(theme.red.linear_multiply(0.18))
+                        .stroke(egui::Stroke::new(1.0_f32, theme.red))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.session.error_message = None;
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(err)
+                                                            .size(12.0)
+                                                            .color(theme.foreground),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                }
 
                 // Multi-Run Comparison Bar (shown whenever multiple runs exist or data recorded)
                 if self.session.runs.len() > 1 || self.session.has_data() {
@@ -1172,6 +1684,7 @@ impl eframe::App for PascoPlotApp {
                         &mut self.drag_states,
                         max_pane,
                         true,
+                        self.settings.plot_font_scale,
                         &mut acts,
                     );
                     acts
@@ -1181,6 +1694,7 @@ impl eframe::App for PascoPlotApp {
                         session: &mut self.session,
                         drag_states: &mut self.drag_states,
                         maximized: self.workspace.maximized,
+                        plot_font_scale: self.settings.plot_font_scale,
                         actions: WorkspaceActions::default(),
                     };
                     self.workspace.tree.ui(&mut behavior, ui);
@@ -1217,4 +1731,20 @@ impl eframe::App for PascoPlotApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+}
+
+fn open_folder_in_file_manager(dir: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+
+    let _ = cmd
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }

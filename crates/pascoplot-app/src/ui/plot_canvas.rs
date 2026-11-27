@@ -85,8 +85,14 @@ pub fn show_plot_canvas(
     hover_index: Option<usize>,
     drag_states: &mut HashMap<usize, PlotDragState>,
     desired_height: f32,
+    plot_font_scale: f32,
 ) -> PlotInteraction {
     let mut out = PlotInteraction::default();
+    let fs = plot_font_scale.clamp(0.8, 2.2);
+    let tick_font = 11.0 * fs;
+    let legend_font = 12.0 * fs;
+    let slope_font = 11.5 * fs;
+    let empty_font = 13.0 * fs;
 
     let desired_size = Vec2::new(ui.available_width().max(120.0), desired_height.max(150.0));
     let (full_rect, _) = ui.allocate_exact_size(desired_size, Sense::hover());
@@ -103,10 +109,14 @@ pub fn show_plot_canvas(
     painter.rect_filled(full_rect, CornerRadius::same(4), theme.background);
 
     let has_legend = !series.is_empty();
-    let left_pad = 58.0f32;
+    let left_pad = (48.0 * fs + 10.0).clamp(52.0, 124.0);
     let right_pad = 14.0f32;
-    let top_pad = if has_legend { 24.0f32 } else { 10.0f32 };
-    let bottom_pad = 34.0f32;
+    let top_pad = if has_legend {
+        (legend_font + 12.0).max(24.0)
+    } else {
+        10.0f32
+    };
+    let bottom_pad = (tick_font * 2.0 + 14.0).max(34.0);
 
     let area = Rect::from_min_max(
         Pos2::new(full_rect.left() + left_pad, full_rect.top() + top_pad),
@@ -118,8 +128,18 @@ pub fn show_plot_canvas(
 
     // FFT Spectrum Mode
     if cfg.show_fft {
-        paint_fft_view(&painter, theme, full_rect, area, ffts);
-        return out;
+        return show_fft_view(
+            ui,
+            &painter,
+            &response,
+            theme,
+            cfg,
+            full_rect,
+            area,
+            ffts,
+            drag_states,
+            fs,
+        );
     }
 
     if series.is_empty() {
@@ -133,7 +153,7 @@ pub fn show_plot_canvas(
             area.center(),
             Align2::CENTER_CENTER,
             "Press Record (Space) or +5 s (F) to plot live data",
-            FontId::proportional(13.0),
+            FontId::proportional(empty_font),
             theme.muted,
         );
         return out;
@@ -171,7 +191,7 @@ pub fn show_plot_canvas(
                 Pos2::new(px, area.bottom() + 4.0),
                 Align2::CENTER_TOP,
                 format_tick(xv, x_step),
-                FontId::proportional(11.0),
+                FontId::proportional(tick_font),
                 theme.muted,
             );
         }
@@ -190,7 +210,7 @@ pub fn show_plot_canvas(
                 Pos2::new(area.left() - 6.0, py),
                 Align2::RIGHT_CENTER,
                 format_tick(yv, y_step),
-                FontId::proportional(11.0),
+                FontId::proportional(tick_font),
                 theme.muted,
             );
         }
@@ -365,7 +385,7 @@ pub fn show_plot_canvas(
                             Pos2::new(px + 8.0, py - 10.0),
                             Align2::LEFT_BOTTOM,
                             format!("slope = {:.3}", tan.slope),
-                            FontId::proportional(11.5),
+                            FontId::proportional(slope_font),
                             theme.yellow,
                         );
                     }
@@ -391,7 +411,7 @@ pub fn show_plot_canvas(
         paint_range_edge_handle(&painter, theme, area, rx1, right_active);
     }
 
-    // 4. Top-right live readout legend
+    // 4. Top-right live readout legend (highlighted hovered point or latest value)
     let mut rx = area.right();
     for s in series.iter().rev() {
         let active_pt = hover_index
@@ -402,18 +422,18 @@ pub fn show_plot_canvas(
             .unwrap_or_else(|| "—".into());
         let text = format!("● {}: {val_str}", s.label);
         let col = theme.series_color(s.color_index, s.custom_color.as_deref());
-        let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), col);
+        let galley = painter.layout_no_wrap(text, FontId::proportional(legend_font), col);
         let w = galley.size().x;
         painter.galley(Pos2::new(rx - w, full_rect.top() + 5.0), galley, col);
-        rx -= w + 14.0;
+        rx -= w + 14.0 * fs.min(1.4);
     }
 
     // 5. X axis label
     painter.text(
-        Pos2::new(area.right(), full_rect.bottom() - 4.0),
+        Pos2::new(area.right(), full_rect.bottom() - 3.0),
         Align2::RIGHT_BOTTOM,
         x_label,
-        FontId::proportional(11.0),
+        FontId::proportional(tick_font),
         theme.muted,
     );
 
@@ -603,13 +623,22 @@ pub fn show_plot_canvas(
     out
 }
 
-fn paint_fft_view(
+#[allow(clippy::too_many_arguments)]
+fn show_fft_view(
+    ui: &mut Ui,
     painter: &egui::Painter,
+    response: &egui::Response,
     theme: &AppTheme,
+    cfg: &GraphConfig,
     full_rect: Rect,
     area: Rect,
     ffts: &[GraphFftEntry],
-) {
+    drag_states: &mut HashMap<usize, PlotDragState>,
+    fs: f32,
+) -> PlotInteraction {
+    let mut out = PlotInteraction::default();
+    let tick_font = 11.0 * fs;
+    let legend_font = 12.0 * fs;
     if ffts.is_empty() {
         painter.rect_stroke(
             area,
@@ -621,10 +650,10 @@ fn paint_fft_view(
             area.center(),
             Align2::CENTER_CENTER,
             "FFT needs at least 8 samples in range",
-            FontId::proportional(13.0),
+            FontId::proportional(13.0 * fs),
             theme.muted,
         );
-        return;
+        return out;
     }
 
     let max_freq = ffts
@@ -637,44 +666,85 @@ fn paint_fft_view(
         .fold(1e-6f64, f64::max)
         * 1.12;
 
-    let map_x = |f: f64| area.left() + ((f / max_freq) as f32) * area.width();
-    let map_y = |a: f64| area.bottom() - ((a / max_amp) as f32) * area.height();
+    let auto_x = (0.0, max_freq);
+    let auto_y = (0.0, max_amp);
+    let (x_min, x_max) = cfg.fft_view_x.unwrap_or(auto_x);
+    let (y_min, y_max) = cfg.fft_view_y.unwrap_or(auto_y);
+    let x_span = (x_max - x_min).max(1e-9);
+    let y_span = (y_max - y_min).max(1e-9);
 
-    let x_step = nice_step(max_freq, 6);
-    let y_step = nice_step(max_amp, 4);
+    let map_x = |f: f64| -> f32 { area.left() + (((f - x_min) / x_span) as f32) * area.width() };
+    let map_y = |a: f64| -> f32 { area.bottom() - (((a - y_min) / y_span) as f32) * area.height() };
+    let unmap_x = |px: f32, bounds: (f64, f64)| -> f64 {
+        bounds.0 + f64::from((px - area.left()) / area.width()) * (bounds.1 - bounds.0)
+    };
+    let unmap_y = |py: f32, bounds: (f64, f64)| -> f64 {
+        bounds.0 + f64::from((area.bottom() - py) / area.height()) * (bounds.1 - bounds.0)
+    };
 
-    let mut xv = 0.0;
-    while xv <= max_freq + x_step * 1e-6 {
+    let x_step = nice_step(x_span, 6);
+    let y_step = nice_step(y_span, 4);
+
+    let mut xv = (x_min / x_step).ceil() * x_step;
+    while xv <= x_max + x_step * 1e-6 {
         let px = map_x(xv);
-        painter.line_segment(
-            [Pos2::new(px, area.top()), Pos2::new(px, area.bottom())],
-            Stroke::new(1.0_f32, theme.grid),
-        );
-        painter.text(
-            Pos2::new(px, area.bottom() + 4.0),
-            Align2::CENTER_TOP,
-            format_tick(xv, x_step),
-            FontId::proportional(11.0),
-            theme.muted,
-        );
+        if px >= area.left() - 1.0 && px <= area.right() + 1.0 {
+            painter.line_segment(
+                [Pos2::new(px, area.top()), Pos2::new(px, area.bottom())],
+                Stroke::new(1.0_f32, theme.grid),
+            );
+            painter.text(
+                Pos2::new(px, area.bottom() + 4.0),
+                Align2::CENTER_TOP,
+                format_tick(xv, x_step),
+                FontId::proportional(tick_font),
+                theme.muted,
+            );
+        }
         xv += x_step;
     }
 
-    let mut yv = 0.0;
-    while yv <= max_amp + y_step * 1e-6 {
+    let mut yv = (y_min / y_step).ceil() * y_step;
+    while yv <= y_max + y_step * 1e-6 {
         let py = map_y(yv);
-        painter.line_segment(
-            [Pos2::new(area.left(), py), Pos2::new(area.right(), py)],
-            Stroke::new(1.0_f32, theme.grid),
-        );
-        painter.text(
-            Pos2::new(area.left() - 6.0, py),
-            Align2::RIGHT_CENTER,
-            format_tick(yv, y_step),
-            FontId::proportional(11.0),
-            theme.muted,
-        );
+        if py >= area.top() - 1.0 && py <= area.bottom() + 1.0 {
+            painter.line_segment(
+                [Pos2::new(area.left(), py), Pos2::new(area.right(), py)],
+                Stroke::new(1.0_f32, theme.grid),
+            );
+            painter.text(
+                Pos2::new(area.left() - 6.0, py),
+                Align2::RIGHT_CENTER,
+                format_tick(yv, y_step),
+                FontId::proportional(tick_font),
+                theme.muted,
+            );
+        }
         yv += y_step;
+    }
+
+    // Subtle dashed zero reference lines if the user pans past 0 Hz or 0 amplitude.
+    if y_min < 0.0 && y_max > 0.0 {
+        let zy = map_y(0.0);
+        draw_dashed_line(
+            painter,
+            Pos2::new(area.left(), zy),
+            Pos2::new(area.right(), zy),
+            Stroke::new(1.0_f32, theme.muted.linear_multiply(0.5)),
+            6.0,
+            4.0,
+        );
+    }
+    if x_min < 0.0 && x_max > 0.0 {
+        let zx = map_x(0.0);
+        draw_dashed_line(
+            painter,
+            Pos2::new(zx, area.top()),
+            Pos2::new(zx, area.bottom()),
+            Stroke::new(1.0_f32, theme.muted.linear_multiply(0.5)),
+            6.0,
+            4.0,
+        );
     }
 
     painter.rect_stroke(
@@ -684,7 +754,29 @@ fn paint_fft_view(
         egui::StrokeKind::Inside,
     );
 
-    let mut rx = area.right();
+    let pointer_pos = response
+        .hover_pos()
+        .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+        .or_else(|| ui.input(|i| i.pointer.latest_pos()));
+    let hover_pos = if response.hovered() {
+        response.hover_pos()
+    } else {
+        None
+    };
+    let region = pointer_pos.map_or(HitRegion::None, |p| hit_region(p, area, full_rect, None));
+
+    let target_freq = hover_pos.and_then(|pos| {
+        if area.contains(pos) {
+            Some(unmap_x(pos.x, (x_min, x_max)))
+        } else {
+            None
+        }
+    });
+
+    let clipped = ui.painter_at(area);
+    let mut crosshair_x: Option<f32> = None;
+    let mut hovered_bins: Vec<Option<(f64, f64)>> = Vec::with_capacity(ffts.len());
+
     for entry in ffts {
         let col = theme.series_color(entry.color_index, entry.custom_color.as_deref());
         let pts: Vec<Pos2> = entry
@@ -693,30 +785,175 @@ fn paint_fft_view(
             .iter()
             .map(|&(f, a)| Pos2::new(map_x(f), map_y(a)))
             .collect();
-        painter.add(Shape::line(pts, Stroke::new(2.0_f32, col)));
+        clipped.add(Shape::line(pts, Stroke::new(2.0_f32, col)));
 
-        // Mark peak frequency
+        // Subtle marker on the dominant peak frequency
         let pk_x = map_x(entry.fft.peak_frequency_hz);
         let pk_y = map_y(entry.fft.peak_amplitude);
-        painter.circle_filled(Pos2::new(pk_x, pk_y), 4.0, col);
+        clipped.circle_filled(Pos2::new(pk_x, pk_y), 3.0, col);
 
-        let text = format!(
-            "● {} peak: {:.2} Hz",
-            entry.label, entry.fft.peak_frequency_hz
+        // Closest FFT bin to cursor hover
+        let nearest = target_freq.and_then(|tf| {
+            entry
+                .fft
+                .bins
+                .iter()
+                .min_by(|a, b| (a.0 - tf).abs().total_cmp(&(b.0 - tf).abs()))
+                .copied()
+        });
+        if let Some((bf, ba)) = nearest {
+            let hx = map_x(bf);
+            let hy = map_y(ba);
+            crosshair_x.get_or_insert(hx);
+            clipped.circle_filled(Pos2::new(hx, hy), 4.5, col);
+            clipped.circle_stroke(
+                Pos2::new(hx, hy),
+                4.5,
+                Stroke::new(1.2_f32, theme.background),
+            );
+        }
+        hovered_bins.push(nearest);
+    }
+
+    if let Some(cx) = crosshair_x {
+        clipped.line_segment(
+            [Pos2::new(cx, area.top()), Pos2::new(cx, area.bottom())],
+            Stroke::new(1.0_f32, theme.muted.linear_multiply(0.55)),
         );
-        let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), col);
+    }
+
+    // Top-right readout: shows hovered (Hz, amplitude) when hovering, or dominant peak otherwise.
+    let mut rx = area.right();
+    for (entry, nearest) in ffts.iter().zip(hovered_bins.iter()).rev() {
+        let col = theme.series_color(entry.color_index, entry.custom_color.as_deref());
+        let text = if let Some((bf, ba)) = nearest {
+            format!("● {}: {bf:.2} Hz ({ba:.3})", entry.label)
+        } else {
+            format!(
+                "● {} peak: {:.2} Hz",
+                entry.label, entry.fft.peak_frequency_hz
+            )
+        };
+        let galley = painter.layout_no_wrap(text, FontId::proportional(legend_font), col);
         let w = galley.size().x;
         painter.galley(Pos2::new(rx - w, full_rect.top() + 5.0), galley, col);
-        rx -= w + 14.0;
+        rx -= w + 14.0 * fs.min(1.4);
     }
 
     painter.text(
-        Pos2::new(area.right(), full_rect.bottom() - 4.0),
+        Pos2::new(area.right(), full_rect.bottom() - 3.0),
         Align2::RIGHT_BOTTOM,
         "Frequency (Hz)",
-        FontId::proportional(11.0),
+        FontId::proportional(tick_font),
         theme.muted,
     );
+
+    // Pointer interactions: axis-drag scaling, pan, scroll zoom, double-click auto-fit reset.
+    let drag_state = drag_states.entry(cfg.id).or_default();
+
+    if response.hovered() || drag_state.kind != DragKind::None {
+        let icon = match (drag_state.kind, region) {
+            (DragKind::Pan, _) => CursorIcon::Grabbing,
+            (DragKind::ScaleY, _) | (DragKind::None, HitRegion::YAxis) => {
+                CursorIcon::ResizeVertical
+            }
+            (DragKind::ScaleX, _) | (DragKind::None, HitRegion::XAxis) => {
+                CursorIcon::ResizeHorizontal
+            }
+            (DragKind::None, HitRegion::PlotArea) => CursorIcon::Crosshair,
+            _ => CursorIcon::Default,
+        };
+        ui.ctx().set_cursor_icon(icon);
+    }
+
+    if response.double_clicked() {
+        out.reset_view = true;
+    }
+
+    if response.hovered() {
+        let (scroll_y, shift, ctrl) =
+            ui.input(|i| (i.raw_scroll_delta.y, i.modifiers.shift, i.modifiers.ctrl));
+        if scroll_y.abs() > 0.0
+            && let Some(pos) = response.hover_pos()
+        {
+            let factor = if scroll_y > 0.0 { 0.85 } else { 1.0 / 0.85 };
+            let zoom_x = !ctrl || shift;
+            let zoom_y = !shift || ctrl;
+            let new_x = if zoom_x {
+                let cx = unmap_x(pos.x.clamp(area.left(), area.right()), (x_min, x_max));
+                let span = (x_span * factor).max(1e-6);
+                let frac = (cx - x_min) / x_span;
+                Some((cx - frac * span, cx + (1.0 - frac) * span))
+            } else {
+                None
+            };
+            let new_y = if zoom_y {
+                let cy = unmap_y(pos.y.clamp(area.top(), area.bottom()), (y_min, y_max));
+                let span = (y_span * factor).max(1e-6);
+                let frac = (cy - y_min) / y_span;
+                Some((cy - frac * span, cy + (1.0 - frac) * span))
+            } else {
+                None
+            };
+            out.set_view = Some((new_x, new_y));
+        }
+    }
+
+    if response.drag_started()
+        && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(pointer_pos)
+    {
+        drag_state.start_pos = pos;
+        drag_state.start_x = (x_min, x_max);
+        drag_state.start_y = (y_min, y_max);
+        drag_state.anchor_x = unmap_x(pos.x.clamp(area.left(), area.right()), (x_min, x_max));
+        drag_state.kind = match hit_region(pos, area, full_rect, None) {
+            HitRegion::XAxis => DragKind::ScaleX,
+            HitRegion::YAxis => DragKind::ScaleY,
+            HitRegion::PlotArea => DragKind::Pan,
+            _ => DragKind::None,
+        };
+    }
+
+    if response.dragged()
+        && let Some(pos) = pointer_pos
+    {
+        match drag_state.kind {
+            DragKind::Pan => {
+                let dx_px = pos.x - drag_state.start_pos.x;
+                let dy_px = pos.y - drag_state.start_pos.y;
+                let sx = drag_state.start_x;
+                let sy = drag_state.start_y;
+                let dx = -f64::from(dx_px / area.width()) * (sx.1 - sx.0);
+                let dy = f64::from(dy_px / area.height()) * (sy.1 - sy.0);
+                out.set_view = Some((Some((sx.0 + dx, sx.1 + dx)), Some((sy.0 + dy, sy.1 + dy))));
+            }
+            DragKind::ScaleX => {
+                let dx_px = f64::from(pos.x - drag_state.start_pos.x);
+                let scale = (-dx_px * 0.008).exp().clamp(0.1, 10.0);
+                let (s0, s1) = drag_state.start_x;
+                let mid = 0.5 * (s0 + s1);
+                let half = (0.5 * (s1 - s0) * scale).max(1e-6);
+                out.set_view = Some((Some((mid - half, mid + half)), None));
+            }
+            DragKind::ScaleY => {
+                let dy_px = f64::from(pos.y - drag_state.start_pos.y);
+                let scale = (dy_px * 0.008).exp().clamp(0.1, 10.0);
+                let (s0, s1) = drag_state.start_y;
+                let mid = 0.5 * (s0 + s1);
+                let half = (0.5 * (s1 - s0) * scale).max(1e-6);
+                out.set_view = Some((None, Some((mid - half, mid + half))));
+            }
+            _ => {}
+        }
+    }
+
+    if response.drag_stopped()
+        || (drag_state.kind != DragKind::None && !ui.input(|i| i.pointer.any_down()))
+    {
+        drag_state.kind = DragKind::None;
+    }
+
+    out
 }
 
 fn paint_range_edge_handle(

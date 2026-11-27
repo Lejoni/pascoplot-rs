@@ -12,7 +12,8 @@ use crate::analysis::AnalysisMode;
 use crate::kinematics::{SmoothingMode, derive_unit};
 use crate::session::{
     CalculatedColumn, GraphConfig, MeasurementSpec, NodeKind, PlotSeries, Run, Sample, SensorState,
-    Session, TriggerConfig, position_measurement_for_sensor, sensor_has_native_measurement,
+    Session, TriggerConfig, format_quantity_label, position_measurement_for_sensor,
+    sensor_has_native_measurement,
 };
 
 fn default_true() -> bool {
@@ -65,10 +66,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Save the full session as a `.pascoplot` JSON project file atomically.
+///
+/// Unconnected bystander sensors discovered during classroom scans (with no recorded data) are
+/// omitted so saved projects stay clean.
 pub fn save_project(session: &Session, path: &Path) -> Result<(), String> {
+    let saved_sensors: Vec<SensorState> = session
+        .sensors
+        .iter()
+        .filter(|s| session.sensor_is_plottable(s))
+        .cloned()
+        .collect();
     let bundle = ProjectFile {
         version: 1,
-        sensors: session.sensors.clone(),
+        sensors: saved_sensors,
         calculated_columns: session.calculated_columns.clone(),
         runs: session.runs.clone(),
         active_run_id: session.active_run_id,
@@ -91,20 +101,29 @@ pub fn load_project(path: &Path) -> Result<Session, String> {
         serde_json::from_str(&raw).map_err(|e| format!("invalid project file: {e}"))?;
 
     let mut session = Session::new();
-    session.sensors = bundle.sensors;
-    // Mark real BLE sensors as disconnected on project reopen (data remains plotted as recorded).
-    for s in &mut session.sensors {
-        if !s.simulated {
-            s.simulated = true;
-            s.sim_type = Some("recorded".into());
-            s.connected = true;
-        }
-    }
-    session.calculated_columns = bundle.calculated_columns;
     if !bundle.runs.is_empty() {
         session.runs = bundle.runs;
         session.active_run_id = bundle.active_run_id;
     }
+    session.sensors = bundle.sensors;
+    // Mark real BLE sensors offline on reopen (data stays plotted/analyzable & can reconnect),
+    // and drop any stray unconnected bystander sensors from older saves that have no data.
+    for s in &mut session.sensors {
+        if !s.simulated {
+            s.connected = false;
+            s.connecting = false;
+            s.battery_level = None;
+        }
+    }
+    let keep_ids: Vec<String> = session
+        .sensors
+        .iter()
+        .filter(|s| s.simulated || session.sensor_has_recorded_data(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+    session.sensors.retain(|s| keep_ids.contains(&s.id));
+
+    session.calculated_columns = bundle.calculated_columns;
     if !bundle.graphs.is_empty() {
         session.graphs = bundle.graphs;
     }
@@ -138,7 +157,12 @@ pub fn export_csv(session: &Session, path: &Path) -> Result<(), String> {
     }
 
     let multi_run = visible_runs.len() > 1;
-    let multi_sensor = session.connected_count() > 1;
+    let multi_sensor = session
+        .sensors
+        .iter()
+        .filter(|s| session.sensor_is_plottable(s))
+        .count()
+        > 1;
 
     struct ColDesc {
         header: String,
@@ -148,21 +172,11 @@ pub fn export_csv(session: &Session, path: &Path) -> Result<(), String> {
     let mut cols: Vec<ColDesc> = Vec::new();
 
     for s in &session.sensors {
-        if !s.connected {
+        if !session.sensor_is_plottable(s) {
             continue;
         }
         for m in &s.measurements {
-            let base = if m.unit.is_empty() {
-                m.name.clone()
-            } else {
-                format!("{} ({})", m.name, m.unit)
-            };
-            let header = if multi_sensor {
-                format!("{} · {base}", s.name)
-            } else {
-                base
-            };
-            let per_run = visible_runs
+            let per_run: Vec<BTreeMap<usize, f64>> = visible_runs
                 .iter()
                 .map(|r| {
                     session
@@ -170,6 +184,15 @@ pub fn export_csv(session: &Session, path: &Path) -> Result<(), String> {
                         .0
                 })
                 .collect();
+            if per_run.iter().all(BTreeMap::is_empty) {
+                continue;
+            }
+            let base = format_quantity_label(&m.name, &m.unit);
+            let header = if multi_sensor {
+                format!("{} · {base}", s.name)
+            } else {
+                base
+            };
             cols.push(ColDesc { header, per_run });
         }
         if let Some(pos_m) = position_measurement_for_sensor(s) {
@@ -453,6 +476,8 @@ pub struct ExportStyle {
     pub muted: String,
     /// Fallback series hex palette.
     pub palette: Vec<String>,
+    /// Font size multiplier for exported axes, legend, and calculation footer (`1.0` = default).
+    pub font_scale: f32,
 }
 
 impl Default for ExportStyle {
@@ -470,6 +495,7 @@ impl Default for ExportStyle {
                 "#9333ea".into(),
                 "#ea580c".into(),
             ],
+            font_scale: 1.0,
         }
     }
 }
@@ -488,20 +514,28 @@ pub fn render_graph_svg(
     let analyses = session.analyses_for_graph(graph_id, &series);
     let active_range = g.and_then(|cfg| cfg.range);
 
+    let fs = f64::from(style.font_scale.clamp(0.8, 2.2));
+    let tick_font = 11.0 * fs;
+    let axis_font = 12.0 * fs;
+    let legend_font = 12.0 * fs;
+    let range_font = 11.5 * fs;
+    let calc_font = 12.5 * fs;
+    let footer_row_h = 20.0 * fs + 2.0;
+
     let has_footer = !analyses.is_empty() || active_range.is_some();
     let footer_rows = analyses.len().max(usize::from(active_range.is_some()));
     let footer_h = if has_footer {
-        22.0 + footer_rows as f64 * 22.0
+        16.0 + 6.0 * fs + footer_rows as f64 * footer_row_h
     } else {
         0.0
     };
 
     let w_u32 = width.max(320);
     let base_h_u32 = height.max(200);
-    let left = 72.0;
+    let left = 56.0 * fs + 16.0;
     let right = 24.0;
-    let top = 40.0;
-    let x_axis_pad = 50.0;
+    let top = 28.0 * fs + 12.0;
+    let x_axis_pad = 40.0 * fs + 10.0;
     let bottom = x_axis_pad + footer_h;
     // Grow total height only if many calculation rows would squeeze the plot area too tightly.
     let min_total_h = (top + 220.0 + bottom).ceil() as u32;
@@ -515,19 +549,10 @@ pub fn render_graph_svg(
         Some(cfg) => {
             let xu = session.quantity_unit(&cfg.x_quantity);
             let yu = session.quantity_unit(&cfg.y_quantity);
-            let xl = if cfg.x_quantity == "time" {
-                "Time (s)".to_string()
-            } else if xu.is_empty() {
-                cfg.x_quantity.clone()
-            } else {
-                format!("{} ({xu})", cfg.x_quantity)
-            };
-            let yl = if yu.is_empty() {
-                cfg.y_quantity.clone()
-            } else {
-                format!("{} ({yu})", cfg.y_quantity)
-            };
-            (xl, yl)
+            (
+                format_quantity_label(&cfg.x_quantity, xu),
+                format_quantity_label(&cfg.y_quantity, yu),
+            )
         }
         None => ("X".into(), "Y".into()),
     };
@@ -567,8 +592,8 @@ pub fn render_graph_svg(
         );
         let _ = writeln!(
             svg,
-            r#"  <text x="{px:.1}" y="{:.1}" fill="{}" font-family="sans-serif" font-size="11" text-anchor="middle">{}</text>"#,
-            top + plot_h + 16.0,
+            r#"  <text x="{px:.1}" y="{:.1}" fill="{}" font-family="sans-serif" font-size="{tick_font:.1}" text-anchor="middle">{}</text>"#,
+            top + plot_h + tick_font + 5.0,
             style.muted,
             format_tick(xv, x_step)
         );
@@ -586,9 +611,9 @@ pub fn render_graph_svg(
         );
         let _ = writeln!(
             svg,
-            r#"  <text x="{:.1}" y="{:.1}" fill="{}" font-family="sans-serif" font-size="11" text-anchor="end">{}</text>"#,
+            r#"  <text x="{:.1}" y="{:.1}" fill="{}" font-family="sans-serif" font-size="{tick_font:.1}" text-anchor="end">{}</text>"#,
             left - 8.0,
-            py + 4.0,
+            py + tick_font * 0.36,
             style.muted,
             format_tick(yv, y_step)
         );
@@ -677,37 +702,40 @@ pub fn render_graph_svg(
     // Axis titles & legend
     let _ = writeln!(
         svg,
-        r#"  <text x="{:.1}" y="{:.1}" fill="{}" font-family="sans-serif" font-size="12" text-anchor="middle">{}</text>"#,
+        r#"  <text x="{:.1}" y="{:.1}" fill="{}" font-family="sans-serif" font-size="{axis_font:.1}" text-anchor="middle">{}</text>"#,
         left + plot_w / 2.0,
-        top + plot_h + 36.0,
+        top + plot_h + tick_font + axis_font + 13.0,
         style.text,
         escape_xml(&x_label)
     );
+    let y_title_x = (axis_font + 4.0).max(16.0);
     let _ = writeln!(
         svg,
-        r#"  <text x="16" y="{:.1}" fill="{}" font-family="sans-serif" font-size="12" text-anchor="middle" transform="rotate(-90 16 {:.1})">{}</text>"#,
+        r#"  <text x="{y_title_x:.1}" y="{:.1}" fill="{}" font-family="sans-serif" font-size="{axis_font:.1}" text-anchor="middle" transform="rotate(-90 {y_title_x:.1} {:.1})">{}</text>"#,
         top + plot_h / 2.0,
         style.text,
         top + plot_h / 2.0,
         escape_xml(&y_label)
     );
 
+    let legend_y = top - 12.0 * fs.min(1.3);
     let mut legend_x = left;
     for s in &series {
         let col = series_hex(style, s.color_index, s.custom_color.as_deref());
         let _ = writeln!(
             svg,
-            r#"  <circle cx="{:.1}" cy="20" r="4" fill="{col}"/>"#,
-            legend_x + 4.0
+            r#"  <circle cx="{:.1}" cy="{:.1}" r="4" fill="{col}"/>"#,
+            legend_x + 4.0,
+            legend_y - legend_font * 0.33
         );
         let _ = writeln!(
             svg,
-            r#"  <text x="{:.1}" y="24" fill="{}" font-family="sans-serif" font-size="12">{}</text>"#,
+            r#"  <text x="{:.1}" y="{legend_y:.1}" fill="{}" font-family="sans-serif" font-size="{legend_font:.1}">{}</text>"#,
             legend_x + 12.0,
             style.text,
             escape_xml(&s.label)
         );
-        legend_x += 28.0 + s.label.len() as f64 * 7.2;
+        legend_x += 28.0 + s.label.len() as f64 * (7.2 * fs);
     }
 
     // Calculations / Analysis summary footer below the graph
@@ -720,11 +748,11 @@ pub fn render_graph_svg(
             style.grid
         );
 
-        let first_row_y = sep_y + 20.0;
+        let first_row_y = sep_y + calc_font + 8.0;
         if let Some((r0, r1)) = active_range {
             let _ = writeln!(
                 svg,
-                r#"  <text x="{:.1}" y="{first_row_y:.1}" fill="{}" font-family="sans-serif" font-size="11.5" text-anchor="end">{}</text>"#,
+                r#"  <text x="{:.1}" y="{first_row_y:.1}" fill="{}" font-family="sans-serif" font-size="{range_font:.1}" text-anchor="end">{}</text>"#,
                 left + plot_w,
                 style.muted,
                 escape_xml(&format!("Range: [{r0:.2}, {r1:.2}]"))
@@ -732,18 +760,18 @@ pub fn render_graph_svg(
         }
 
         for (idx, entry) in analyses.iter().enumerate() {
-            let row_y = first_row_y + idx as f64 * 22.0;
+            let row_y = first_row_y + idx as f64 * footer_row_h;
             let col = series_hex(style, entry.color_index, entry.custom_color.as_deref());
             let summary = entry.result.summary();
             let _ = writeln!(
                 svg,
                 r#"  <circle cx="{:.1}" cy="{:.1}" r="4" fill="{col}"/>"#,
                 left + 4.0,
-                row_y - 4.0
+                row_y - calc_font * 0.33
             );
             let _ = writeln!(
                 svg,
-                r#"  <text x="{:.1}" y="{row_y:.1}" fill="{col}" font-family="sans-serif" font-size="12.5">{}: {}</text>"#,
+                r#"  <text x="{:.1}" y="{row_y:.1}" fill="{col}" font-family="sans-serif" font-size="{calc_font:.1}">{}: {}</text>"#,
                 left + 14.0,
                 escape_xml(&entry.label),
                 escape_xml(&summary)

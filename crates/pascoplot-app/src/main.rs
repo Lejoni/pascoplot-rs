@@ -1,6 +1,7 @@
 //! Entry point for `pascoplot` — pure-Rust cross-platform PASCO wireless sensor plotter.
 
 mod app;
+mod settings;
 mod theme;
 mod ui;
 

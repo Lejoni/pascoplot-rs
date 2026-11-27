@@ -3,12 +3,13 @@
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 use pascoplot_core::io::ExportStyle;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 pub mod omarchy;
 
 /// User theme selection mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemePreference {
     /// Follow Omarchy live theme when present on Linux; otherwise follow OS Dark/Light mode.
     #[default]
@@ -181,13 +182,14 @@ impl AppTheme {
 
     /// Convert to [`ExportStyle`] for SVG/PNG lab-report figure export.
     #[must_use]
-    pub fn to_export_style(&self) -> ExportStyle {
+    pub fn to_export_style(&self, plot_font_scale: f32) -> ExportStyle {
         ExportStyle {
             bg: to_hex(self.card),
             grid: to_hex(blend(self.card, self.foreground, 0.16)),
             text: to_hex(self.foreground),
             muted: to_hex(blend(self.card, self.foreground, 0.58)),
             palette: self.series_palette.iter().map(|&c| to_hex(c)).collect(),
+            font_scale: plot_font_scale.clamp(0.8, 2.2),
         }
     }
 

@@ -8,9 +8,9 @@ use egui_tiles::{
     Behavior, Container, Linear, LinearDir, SimplificationOptions, TabState, Tile, TileId, Tiles,
     Tree, UiResponse,
 };
-use pascoplot_core::Session;
 use pascoplot_core::analysis::AnalysisMode;
 use pascoplot_core::kinematics::SmoothingMode;
+use pascoplot_core::{Session, format_quantity_label, format_quantity_name};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::{AppTheme, blend};
@@ -34,7 +34,7 @@ pub enum LayoutPreset {
     Stack,
     /// Side-by-side horizontal columns.
     Columns,
-    /// Automatic 2D grid (ideal for 3–4 graphs).
+    /// Hyprland-style tiled grid (2/4 + 1/4 + 1/4 for 3 panes, 2×2 for 4 panes).
     Grid,
     /// Full-space tabbed view (one graph or table takes 100% of the canvas).
     Tabs,
@@ -160,6 +160,12 @@ impl WorkspaceLayout {
         }
 
         let wrapped = self.tree.tiles.insert_tab_tile(vec![new_tile]);
+
+        if self.active_preset == LayoutPreset::Grid {
+            self.add_pane_tiled_grid(root_id, wrapped);
+            return;
+        }
+
         match self.tree.tiles.get_mut(root_id) {
             Some(Tile::Container(Container::Linear(linear))) => {
                 if pane == WorkspacePane::DataTable {
@@ -172,11 +178,9 @@ impl WorkspaceLayout {
             }
             _ => {
                 let new_root = match self.active_preset {
-                    LayoutPreset::Columns => self.tree.tiles.insert_container(Linear::new(
-                        LinearDir::Horizontal,
-                        vec![root_id, wrapped],
-                    )),
-                    LayoutPreset::Grid => self.tree.tiles.insert_grid_tile(vec![root_id, wrapped]),
+                    LayoutPreset::Columns | LayoutPreset::Grid => self.tree.tiles.insert_container(
+                        Linear::new(LinearDir::Horizontal, vec![root_id, wrapped]),
+                    ),
                     LayoutPreset::Stack | LayoutPreset::Tabs => {
                         let mut linear = Linear::new(LinearDir::Vertical, vec![root_id, wrapped]);
                         if pane == WorkspacePane::DataTable {
@@ -186,6 +190,64 @@ impl WorkspaceLayout {
                     }
                 };
                 self.tree.root = Some(new_root);
+            }
+        }
+    }
+
+    /// Insert a new tab-wrapped pane into a Hyprland-style 2-column tiled grid:
+    /// - 1 → 2 panes: 50% | 50% horizontal split
+    /// - 2 → 3 panes: left 2/4, right split vertically into 1/4 + 1/4
+    /// - 3 → 4 panes: left splits vertically into 1/4 + 1/4 (2×2 grid)
+    /// - 4 → 5 panes: right column appends a 3rd row
+    fn add_pane_tiled_grid(&mut self, root_id: TileId, wrapped: TileId) {
+        let two_cols = match self.tree.tiles.get(root_id) {
+            Some(Tile::Container(Container::Linear(linear)))
+                if linear.dir == LinearDir::Horizontal && linear.children.len() == 2 =>
+            {
+                Some((linear.children[0], linear.children[1]))
+            }
+            _ => None,
+        };
+
+        let Some((left_id, right_id)) = two_cols else {
+            let new_root = self
+                .tree
+                .tiles
+                .insert_container(Linear::new(LinearDir::Horizontal, vec![root_id, wrapped]));
+            self.tree.root = Some(new_root);
+            return;
+        };
+
+        let left_count = count_leaf_panes(&self.tree.tiles, left_id);
+        let right_count = count_leaf_panes(&self.tree.tiles, right_id);
+        let (target_idx, target_id) = if left_count < right_count {
+            (0usize, left_id)
+        } else {
+            (1usize, right_id)
+        };
+
+        let target_is_vertical = matches!(
+            self.tree.tiles.get(target_id),
+            Some(Tile::Container(Container::Linear(l))) if l.dir == LinearDir::Vertical
+        );
+
+        if target_is_vertical {
+            if let Some(Tile::Container(Container::Linear(col))) =
+                self.tree.tiles.get_mut(target_id)
+            {
+                col.add_child(wrapped);
+            }
+        } else {
+            let new_col = self
+                .tree
+                .tiles
+                .insert_container(Linear::new(LinearDir::Vertical, vec![target_id, wrapped]));
+            if let Some(Tile::Container(Container::Linear(root))) = self.tree.tiles.get_mut(root_id)
+            {
+                let old_share = root.shares[target_id];
+                root.children[target_idx] = new_col;
+                root.shares.replace_with(target_id, new_col);
+                root.shares.set_share(new_col, old_share);
             }
         }
     }
@@ -278,11 +340,62 @@ fn build_tree(panes: &[WorkspacePane], preset: LayoutPreset) -> Tree<WorkspacePa
                 .into_iter()
                 .map(|id| tiles.insert_tab_tile(vec![id]))
                 .collect();
-            tiles.insert_grid_tile(tab_wrapped)
+            build_tiled_grid_root(&mut tiles, tab_wrapped)
         }
     };
 
     Tree::new("pascoplot_workspace", root, tiles)
+}
+
+/// Build a Hyprland-style 2-column tiled grid root:
+/// - 1 pane: full area
+/// - 2 panes: 50% | 50% horizontal split
+/// - 3 panes: 2/4 left pane + right column split vertically into 1/4 + 1/4
+/// - 4 panes: 2×2 grid (`[0 / 2] | [1 / 3]`)
+/// - 5+ panes: balanced 2-column split (floor(n/2) on left, ceil(n/2) on right)
+fn build_tiled_grid_root(tiles: &mut Tiles<WorkspacePane>, mut items: Vec<TileId>) -> TileId {
+    match items.len() {
+        1 => items.pop().unwrap(),
+        2 => tiles.insert_horizontal_tile(items),
+        3 => {
+            let third = items.pop().unwrap();
+            let second = items.pop().unwrap();
+            let first = items.pop().unwrap();
+            let right_col = tiles.insert_vertical_tile(vec![second, third]);
+            tiles.insert_horizontal_tile(vec![first, right_col])
+        }
+        4 => {
+            let fourth = items.pop().unwrap();
+            let third = items.pop().unwrap();
+            let second = items.pop().unwrap();
+            let first = items.pop().unwrap();
+            let left_col = tiles.insert_vertical_tile(vec![first, third]);
+            let right_col = tiles.insert_vertical_tile(vec![second, fourth]);
+            tiles.insert_horizontal_tile(vec![left_col, right_col])
+        }
+        n => {
+            let left_count = n / 2;
+            let right_items = items.split_off(left_count);
+            let left_col = if items.len() == 1 {
+                items.pop().unwrap()
+            } else {
+                tiles.insert_vertical_tile(items)
+            };
+            let right_col = tiles.insert_vertical_tile(right_items);
+            tiles.insert_horizontal_tile(vec![left_col, right_col])
+        }
+    }
+}
+
+fn count_leaf_panes(tiles: &Tiles<WorkspacePane>, tile_id: TileId) -> usize {
+    match tiles.get(tile_id) {
+        Some(Tile::Pane(_)) => 1,
+        Some(Tile::Container(container)) => container
+            .children()
+            .map(|&child| count_leaf_panes(tiles, child))
+            .sum(),
+        None => 0,
+    }
 }
 
 /// Pending actions emitted from inside tile panes to be handled after `tree.ui(...)`.
@@ -299,6 +412,7 @@ pub struct WorkspaceBehavior<'a> {
     pub session: &'a mut Session,
     pub drag_states: &'a mut HashMap<usize, PlotDragState>,
     pub maximized: Option<WorkspacePane>,
+    pub plot_font_scale: f32,
     pub actions: WorkspaceActions,
 }
 
@@ -311,6 +425,7 @@ impl Behavior<WorkspacePane> for WorkspaceBehavior<'_> {
             self.drag_states,
             *pane,
             self.maximized == Some(*pane),
+            self.plot_font_scale,
             &mut self.actions,
         );
         UiResponse::None
@@ -434,6 +549,7 @@ impl Behavior<WorkspacePane> for WorkspaceBehavior<'_> {
 
 /// Render either a Graph pane or the Data Table pane (used both inside `egui_tiles` and when
 /// maximized full-screen).
+#[allow(clippy::too_many_arguments)]
 pub fn render_pane_contents(
     ui: &mut Ui,
     theme: &AppTheme,
@@ -441,6 +557,7 @@ pub fn render_pane_contents(
     drag_states: &mut HashMap<usize, PlotDragState>,
     pane: WorkspacePane,
     is_maximized: bool,
+    plot_font_scale: f32,
     actions: &mut WorkspaceActions,
 ) {
     egui::Frame::NONE
@@ -449,16 +566,26 @@ pub fn render_pane_contents(
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| match pane {
             WorkspacePane::DataTable => {
-                if show_data_table(ui, theme, session, is_maximized) {
+                if show_data_table(ui, theme, session, is_maximized, plot_font_scale) {
                     actions.toggle_maximize = Some(WorkspacePane::DataTable);
                 }
             }
             WorkspacePane::Graph(gid) => {
-                render_graph_pane(ui, theme, session, drag_states, gid, is_maximized, actions);
+                render_graph_pane(
+                    ui,
+                    theme,
+                    session,
+                    drag_states,
+                    gid,
+                    is_maximized,
+                    plot_font_scale,
+                    actions,
+                );
             }
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_graph_pane(
     ui: &mut Ui,
     theme: &AppTheme,
@@ -466,6 +593,7 @@ fn render_graph_pane(
     drag_states: &mut HashMap<usize, PlotDragState>,
     gid: usize,
     is_maximized: bool,
+    plot_font_scale: f32,
     actions: &mut WorkspaceActions,
 ) {
     let Some(cfg_snapshot) = session.graphs.iter().find(|g| g.id == gid).cloned() else {
@@ -484,6 +612,7 @@ fn render_graph_pane(
         ui.label(RichText::new("Y:").size(12.0).color(theme.muted));
         let mut y_qty = cfg_snapshot.y_quantity.clone();
         egui::ComboBox::from_id_salt(("y_qty", gid))
+            .wrap_mode(egui::TextWrapMode::Extend)
             .selected_text(format_qty_label(session, &y_qty))
             .show_ui(ui, |ui| {
                 for q in &session.quantities {
@@ -500,12 +629,14 @@ fn render_graph_pane(
                 g.y_quantity = y_qty;
                 g.selected_sensor_ids = new_selected;
                 g.view_y = None;
+                g.fft_view_y = None;
             }
         }
 
         ui.label(RichText::new("X:").size(12.0).color(theme.muted));
         let mut x_qty = cfg_snapshot.x_quantity.clone();
         egui::ComboBox::from_id_salt(("x_qty", gid))
+            .wrap_mode(egui::TextWrapMode::Extend)
             .selected_text(format_qty_label(session, &x_qty))
             .show_ui(ui, |ui| {
                 for q in &session.quantities {
@@ -518,6 +649,7 @@ fn render_graph_pane(
         {
             g.x_quantity = x_qty;
             g.view_x = None;
+            g.fft_view_x = None;
         }
 
         if series.iter().any(|s| s.derived) {
@@ -650,12 +782,15 @@ fn render_graph_pane(
     ui.add_space(4.0);
 
     // Reserve exact height for range pill + analysis readout strip below plot if active
+    let fs = plot_font_scale.clamp(0.8, 2.2);
+    let analysis_font = 12.0 * fs;
+    let analysis_row_h = 18.0 * fs + 6.0;
     let mut footer_reserve = 0.0_f32;
     if cfg_snapshot.range.is_some() {
         footer_reserve += 24.0;
     }
     if !analyses.is_empty() && !cfg_snapshot.show_fft {
-        footer_reserve += (analyses.len() as f32) * 22.0 + 6.0;
+        footer_reserve += (analyses.len() as f32) * analysis_row_h + 6.0;
     }
     let canvas_h = (ui.available_height() - footer_reserve).max(110.0);
 
@@ -675,6 +810,7 @@ fn render_graph_pane(
         session.hover_index,
         drag_states,
         canvas_h,
+        fs,
     );
 
     if let Some((nx, ny)) = inter.set_view {
@@ -710,10 +846,10 @@ fn render_graph_pane(
         for entry in &analyses {
             let col = theme.series_color(entry.color_index, entry.custom_color.as_deref());
             let summary = entry.result.summary();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!("● {}: {summary}", entry.label))
-                        .size(12.0)
+                        .size(analysis_font)
                         .color(col),
                 );
                 if entry.result.valid && ui.small_button("Copy").clicked() {
@@ -725,22 +861,11 @@ fn render_graph_pane(
 }
 
 fn format_qty_label(session: &Session, key: &str) -> String {
-    let display = if key == "time" { "Time" } else { key };
-    let unit = session.quantity_unit(key);
-    if unit.is_empty() {
-        display.to_string()
-    } else {
-        format!("{display} ({unit})")
-    }
+    format_quantity_label(key, session.quantity_unit(key))
 }
 
-fn format_qty_short(session: &Session, key: &str) -> String {
-    let _ = session;
-    if key == "time" {
-        "Time".into()
-    } else {
-        key.to_string()
-    }
+fn format_qty_short(_session: &Session, key: &str) -> String {
+    format_quantity_name(key)
 }
 
 #[cfg(test)]
@@ -788,9 +913,17 @@ mod tests {
 
         ws.apply_preset(&session, LayoutPreset::Grid);
         let root_id = ws.tree.root.expect("root");
+        // 3 panes in Grid mode: 2/4 left pane + right column split vertically into 1/4 + 1/4
+        let Some(Tile::Container(Container::Linear(root_h))) = ws.tree.tiles.get(root_id) else {
+            panic!("expected horizontal tiled grid root");
+        };
+        assert_eq!(root_h.dir, LinearDir::Horizontal);
+        assert_eq!(root_h.children.len(), 2);
+        assert_eq!(count_leaf_panes(&ws.tree.tiles, root_h.children[0]), 1);
         assert!(matches!(
-            ws.tree.tiles.get(root_id),
-            Some(Tile::Container(Container::Grid(_)))
+            ws.tree.tiles.get(root_h.children[1]),
+            Some(Tile::Container(Container::Linear(v)))
+                if v.dir == LinearDir::Vertical && v.children.len() == 2
         ));
 
         ws.maximized = Some(WorkspacePane::Graph(g2));
@@ -798,6 +931,54 @@ mod tests {
         ws.sync_with_session(&session);
         assert!(!ws.has_pane(WorkspacePane::Graph(g2)));
         assert_eq!(ws.maximized, None);
+    }
+
+    #[test]
+    fn grid_preset_grows_and_shrinks_like_hyprland_tiling() {
+        let mut session = Session::new();
+        let mut ws = WorkspaceLayout::from_session(&session, LayoutPreset::Grid, false);
+        ws.tree.simplify(&simplification_options());
+
+        // 1 -> 2 panes: 50/50 horizontal split
+        let g2 = session.add_graph().expect("g2");
+        ws.add_pane(WorkspacePane::Graph(g2));
+        let root_id = ws.tree.root.expect("root");
+        assert!(matches!(
+            ws.tree.tiles.get(root_id),
+            Some(Tile::Container(Container::Linear(h)))
+                if h.dir == LinearDir::Horizontal && h.children.len() == 2
+        ));
+
+        // 2 -> 3 panes: left 2/4, right 1/4 + 1/4
+        let g3 = session.add_graph().expect("g3");
+        ws.add_pane(WorkspacePane::Graph(g3));
+        let root_id = ws.tree.root.expect("root");
+        let Some(Tile::Container(Container::Linear(h))) = ws.tree.tiles.get(root_id) else {
+            panic!("expected horizontal root");
+        };
+        assert_eq!(h.children.len(), 2);
+        assert_eq!(count_leaf_panes(&ws.tree.tiles, h.children[0]), 1);
+        assert_eq!(count_leaf_panes(&ws.tree.tiles, h.children[1]), 2);
+
+        // 3 -> 4 panes: 2x2 grid (each column has 2 stacked panes)
+        ws.toggle_data_table();
+        let root_id = ws.tree.root.expect("root");
+        let Some(Tile::Container(Container::Linear(h))) = ws.tree.tiles.get(root_id) else {
+            panic!("expected horizontal root");
+        };
+        assert_eq!(h.children.len(), 2);
+        assert_eq!(count_leaf_panes(&ws.tree.tiles, h.children[0]), 2);
+        assert_eq!(count_leaf_panes(&ws.tree.tiles, h.children[1]), 2);
+
+        // 4 -> 3 panes (close table): left column collapses back to 2/4 full height!
+        ws.toggle_data_table();
+        let root_id = ws.tree.root.expect("root");
+        let Some(Tile::Container(Container::Linear(h))) = ws.tree.tiles.get(root_id) else {
+            panic!("expected horizontal root");
+        };
+        assert_eq!(h.children.len(), 2);
+        assert_eq!(count_leaf_panes(&ws.tree.tiles, h.children[0]), 1);
+        assert_eq!(count_leaf_panes(&ws.tree.tiles, h.children[1]), 2);
     }
 
     #[test]
