@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "pascoplot-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "eframe",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "pascoplot-ble"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pascoplot-core",
  "pascorust",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "pascoplot-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "resvg",
  "rustfft",

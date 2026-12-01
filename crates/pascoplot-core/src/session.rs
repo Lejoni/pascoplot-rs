@@ -119,28 +119,67 @@ pub enum TriggerEdge {
     Falling,
 }
 
-/// Automatic start trigger and/or fixed-duration auto-stop settings.
+fn default_trigger_measurement() -> String {
+    "Distance".into()
+}
+
+/// Automatic start and stop trigger settings (supporting both time and value thresholds).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TriggerConfig {
     /// Enable threshold start trigger.
+    #[serde(default)]
     pub start_trigger_enabled: bool,
-    /// Sensor ID to monitor for the trigger (`None` = first matching sensor).
+    /// Optional start delay in seconds after pressing Record (before logging / arming value trigger).
+    #[serde(default)]
+    pub start_delay_secs: Option<f64>,
+    /// Sensor ID to monitor for the start trigger (`None` = first matching sensor).
+    #[serde(default)]
     pub source_sensor_id: Option<String>,
-    /// Measurement name to monitor (e.g. `"Force"`, `"Distance"`).
+    /// Measurement name to monitor for the start trigger (e.g. `"Force"`, `"Distance"`).
+    #[serde(default = "default_trigger_measurement")]
     pub measurement: String,
-    /// Rising or falling threshold crossing.
+    /// Rising or falling threshold crossing for the start trigger.
+    #[serde(default)]
     pub edge: TriggerEdge,
-    /// Trigger threshold value.
+    /// Start trigger threshold value.
+    #[serde(default)]
     pub threshold: f64,
-    /// Optional automatic recording stop duration in seconds.
+
+    /// Optional automatic recording stop duration in seconds (relative to recording start `t = 0`).
+    #[serde(default)]
     pub auto_stop_secs: Option<f64>,
-    /// Runtime state: currently waiting for threshold crossing before logging.
+    /// Enable threshold stop trigger.
+    #[serde(default)]
+    pub stop_trigger_enabled: bool,
+    /// Sensor ID to monitor for the stop trigger (`None` = first matching sensor).
+    #[serde(default)]
+    pub stop_source_sensor_id: Option<String>,
+    /// Measurement name to monitor for the stop trigger (e.g. `"Force"`, `"Distance"`).
+    #[serde(default = "default_trigger_measurement")]
+    pub stop_measurement: String,
+    /// Rising or falling threshold crossing for the stop trigger.
+    #[serde(default)]
+    pub stop_edge: TriggerEdge,
+    /// Stop trigger threshold value.
+    #[serde(default)]
+    pub stop_threshold: f64,
+
+    /// Runtime state: currently waiting for start delay and/or start threshold crossing.
     #[serde(skip)]
     pub waiting_for_trigger: bool,
-    /// Previous observed trigger value for edge detection.
+    /// Raw timestamp captured on the first incoming sample after arming (for start delay).
+    #[serde(skip)]
+    pub arm_t0: Option<f64>,
+    /// Remaining start-delay countdown in seconds while waiting (for live UI overlay).
+    #[serde(skip)]
+    pub delay_remaining_secs: Option<f64>,
+    /// Previous observed start-trigger value for edge detection.
     #[serde(skip)]
     pub prev_value: Option<f64>,
-    /// Timestamp offset captured at the moment the trigger fired.
+    /// Previous observed stop-trigger value for edge detection.
+    #[serde(skip)]
+    pub stop_prev_value: Option<f64>,
+    /// Timestamp offset captured at the moment recording actually begins (`t = 0.0`).
     #[serde(skip)]
     pub trigger_t0: Option<f64>,
 }
@@ -149,15 +188,50 @@ impl Default for TriggerConfig {
     fn default() -> Self {
         Self {
             start_trigger_enabled: false,
+            start_delay_secs: None,
             source_sensor_id: None,
-            measurement: "Distance".into(),
+            measurement: default_trigger_measurement(),
             edge: TriggerEdge::Rising,
             threshold: 1.0,
             auto_stop_secs: None,
+            stop_trigger_enabled: false,
+            stop_source_sensor_id: None,
+            stop_measurement: default_trigger_measurement(),
+            stop_edge: TriggerEdge::Falling,
+            stop_threshold: 0.0,
             waiting_for_trigger: false,
+            arm_t0: None,
+            delay_remaining_secs: None,
             prev_value: None,
+            stop_prev_value: None,
             trigger_t0: None,
         }
+    }
+}
+
+impl TriggerConfig {
+    /// Returns `true` if any start or stop condition (time or value) is currently enabled.
+    #[must_use]
+    pub fn is_any_enabled(&self) -> bool {
+        self.start_trigger_enabled
+            || self.start_delay_secs.is_some_and(|s| s > 0.0)
+            || self.stop_trigger_enabled
+            || self.auto_stop_secs.is_some_and(|s| s > 0.0)
+    }
+
+    /// Returns `true` if any start condition (delay or value threshold) must be satisfied before
+    /// logging samples.
+    #[must_use]
+    pub fn has_start_condition(&self) -> bool {
+        self.start_trigger_enabled || self.start_delay_secs.is_some_and(|s| s > 0.0)
+    }
+
+    /// Clear all start and stop conditions back to manual recording.
+    pub fn clear_all(&mut self) {
+        self.start_trigger_enabled = false;
+        self.start_delay_secs = None;
+        self.stop_trigger_enabled = false;
+        self.auto_stop_secs = None;
     }
 }
 
@@ -808,71 +882,67 @@ impl Session {
             self.start_new_run();
         }
         self.recording = true;
+        self.trigger.arm_t0 = None;
+        self.trigger.delay_remaining_secs = self.trigger.start_delay_secs.filter(|&s| s > 0.0);
         self.trigger.prev_value = None;
+        self.trigger.stop_prev_value = None;
         self.trigger.trigger_t0 = None;
-        self.trigger.waiting_for_trigger = self.trigger.start_trigger_enabled;
+        self.trigger.waiting_for_trigger = self.trigger.has_start_condition();
         self.status_message = if self.trigger.waiting_for_trigger {
-            format!(
-                "Armed: waiting for {} {} {:.2}",
-                self.trigger.measurement,
-                match self.trigger.edge {
-                    TriggerEdge::Rising => "≥",
-                    TriggerEdge::Falling => "≤",
-                },
-                self.trigger.threshold
-            )
+            if let Some(delay) = self.trigger.start_delay_secs.filter(|&s| s > 0.0) {
+                format!("Armed: starting in {delay:.1} s...")
+            } else {
+                self.format_armed_value_status()
+            }
         } else {
             "Recording".into()
         };
         Ok(())
     }
 
+    fn format_armed_value_status(&self) -> String {
+        let unit = self
+            .find_quantity(&self.trigger.measurement)
+            .map(|q| q.unit.as_str())
+            .unwrap_or("");
+        let unit_suffix = if unit.is_empty() {
+            String::new()
+        } else {
+            format!(" {unit}")
+        };
+        format!(
+            "Armed: waiting for {} {} {:.2}{unit_suffix}",
+            format_quantity_name(&self.trigger.measurement),
+            match self.trigger.edge {
+                TriggerEdge::Rising => "≥",
+                TriggerEdge::Falling => "≤",
+            },
+            self.trigger.threshold
+        )
+    }
+
     /// Stop active recording.
     pub fn stop_recording(&mut self) {
         self.recording = false;
         self.trigger.waiting_for_trigger = false;
+        self.trigger.arm_t0 = None;
+        self.trigger.delay_remaining_secs = None;
+        self.trigger.prev_value = None;
+        self.trigger.stop_prev_value = None;
         self.status_message = "Recording stopped".into();
     }
 
-    /// Ingest one incoming sample (from BLE or simulator), enforcing trigger & auto-stop rules.
+    /// Ingest one incoming sample (from BLE or simulator), enforcing start & stop triggers
+    /// (both time and value thresholds).
     ///
-    /// Returns `true` if auto-stop fired and recording should be stopped.
+    /// Returns `true` if a stop trigger or auto-stop duration fired and recording should stop.
     pub fn ingest_sample(&mut self, raw_t: f64, values: HashMap<String, f64>) -> bool {
         if values.is_empty() {
             return false;
         }
 
-        // Check start trigger if armed.
-        if self.trigger.waiting_for_trigger {
-            if let Some(v) = self.extract_trigger_value(&values) {
-                let fired = match (self.trigger.prev_value, self.trigger.edge) {
-                    (Some(prev), TriggerEdge::Rising) => {
-                        prev < self.trigger.threshold && v >= self.trigger.threshold
-                    }
-                    (Some(prev), TriggerEdge::Falling) => {
-                        prev > self.trigger.threshold && v <= self.trigger.threshold
-                    }
-                    (None, TriggerEdge::Rising) => v >= self.trigger.threshold,
-                    (None, TriggerEdge::Falling) => v <= self.trigger.threshold,
-                };
-                self.trigger.prev_value = Some(v);
-                if !fired {
-                    return false;
-                }
-                self.trigger.waiting_for_trigger = false;
-                self.trigger.trigger_t0 = Some(raw_t);
-                self.status_message = "Recording (triggered)".into();
-            } else {
-                return false;
-            }
-        }
-
-        let t = match self.trigger.trigger_t0 {
-            Some(t0) => (raw_t - t0).max(0.0),
-            None => raw_t,
-        };
-
-        // Apply any armed pending_zero offsets on first sample.
+        // Apply any armed pending_zero offsets BEFORE checking start/stop triggers so a sensor
+        // zeroed prior to recording triggers relative to 0.0 instead of its raw baseline.
         for sensor in &mut self.sensors {
             if !sensor.connected || !sensor.pending_zero {
                 continue;
@@ -893,6 +963,90 @@ impl Session {
             }
         }
 
+        // Check start conditions if armed (time delay first, then optional value threshold).
+        if self.trigger.waiting_for_trigger {
+            if let Some(delay) = self.trigger.start_delay_secs.filter(|&s| s > 0.0) {
+                let arm_t0 = *self.trigger.arm_t0.get_or_insert(raw_t);
+                let elapsed = (raw_t - arm_t0).max(0.0);
+                if elapsed < delay {
+                    let rem = (delay - elapsed).max(0.0);
+                    self.trigger.delay_remaining_secs = Some(rem);
+                    self.status_message = if self.trigger.start_trigger_enabled {
+                        format!("Armed: delay {rem:.1} s before value trigger...")
+                    } else {
+                        format!("Armed: starting in {rem:.1} s...")
+                    };
+                    return false;
+                }
+                self.trigger.delay_remaining_secs = None;
+            }
+
+            if self.trigger.start_trigger_enabled {
+                if let Some(v) = self.extract_effective_measurement(
+                    self.trigger.source_sensor_id.as_deref(),
+                    &self.trigger.measurement,
+                    &values,
+                ) {
+                    let fired = match (self.trigger.prev_value, self.trigger.edge) {
+                        (Some(prev), TriggerEdge::Rising) => {
+                            prev < self.trigger.threshold && v >= self.trigger.threshold
+                        }
+                        (Some(prev), TriggerEdge::Falling) => {
+                            prev > self.trigger.threshold && v <= self.trigger.threshold
+                        }
+                        (None, TriggerEdge::Rising) => v >= self.trigger.threshold,
+                        (None, TriggerEdge::Falling) => v <= self.trigger.threshold,
+                    };
+                    self.trigger.prev_value = Some(v);
+                    if !fired {
+                        self.status_message = self.format_armed_value_status();
+                        return false;
+                    }
+                    self.trigger.waiting_for_trigger = false;
+                    self.trigger.trigger_t0 = Some(raw_t);
+                    self.status_message = "Recording (triggered)".into();
+                } else {
+                    return false;
+                }
+            } else {
+                // Start delay completed with no value trigger -> begin recording at t = 0.0.
+                self.trigger.waiting_for_trigger = false;
+                self.trigger.trigger_t0 = Some(raw_t);
+                self.status_message = "Recording".into();
+            }
+        }
+
+        let t = match self.trigger.trigger_t0 {
+            Some(t0) => (raw_t - t0).max(0.0),
+            None => raw_t,
+        };
+
+        // Evaluate stop value trigger against this sample BEFORE moving `values` into the run
+        // so the threshold-crossing sample is preserved as the final point of the run.
+        let stop_value_fired = if self.trigger.stop_trigger_enabled {
+            if let Some(v) = self.extract_effective_measurement(
+                self.trigger.stop_source_sensor_id.as_deref(),
+                &self.trigger.stop_measurement,
+                &values,
+            ) {
+                let fired = match (self.trigger.stop_prev_value, self.trigger.stop_edge) {
+                    (Some(prev), TriggerEdge::Rising) => {
+                        prev < self.trigger.stop_threshold && v >= self.trigger.stop_threshold
+                    }
+                    (Some(prev), TriggerEdge::Falling) => {
+                        prev > self.trigger.stop_threshold && v <= self.trigger.stop_threshold
+                    }
+                    (None, _) => false,
+                };
+                self.trigger.stop_prev_value = Some(v);
+                fired
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         self.active_run_mut().samples.push(Sample { t, values });
         self.dirty = true;
 
@@ -909,6 +1063,28 @@ impl Session {
             }
         }
 
+        if stop_value_fired {
+            let meas_name = format_quantity_name(&self.trigger.stop_measurement);
+            let unit = self
+                .find_quantity(&self.trigger.stop_measurement)
+                .map(|q| q.unit.as_str())
+                .unwrap_or("");
+            let unit_suffix = if unit.is_empty() {
+                String::new()
+            } else {
+                format!(" {unit}")
+            };
+            let edge_sym = match self.trigger.stop_edge {
+                TriggerEdge::Rising => "≥",
+                TriggerEdge::Falling => "≤",
+            };
+            let thresh = self.trigger.stop_threshold;
+            self.stop_recording();
+            self.status_message =
+                format!("Stopped on {meas_name} {edge_sym} {thresh:.2}{unit_suffix}");
+            return true;
+        }
+
         if let Some(limit) = self.trigger.auto_stop_secs
             && limit > 0.0
             && t >= limit
@@ -920,21 +1096,97 @@ impl Session {
         false
     }
 
-    fn extract_trigger_value(&self, values: &HashMap<String, f64>) -> Option<f64> {
-        if let Some(sid) = &self.trigger.source_sensor_id {
-            return values
-                .get(&format!("{sid}:{}", self.trigger.measurement))
-                .copied();
-        }
-        for s in &self.sensors {
-            if !s.connected {
-                continue;
+    /// Returns `(is_zeroed, is_inverted)` for the currently configured start-trigger measurement.
+    #[must_use]
+    pub fn trigger_effective_modifiers(&self) -> (bool, bool) {
+        self.trigger_modifiers_for(
+            self.trigger.source_sensor_id.as_deref(),
+            &self.trigger.measurement,
+        )
+    }
+
+    /// Returns `(is_zeroed, is_inverted)` for the currently configured stop-trigger measurement.
+    #[must_use]
+    pub fn stop_trigger_effective_modifiers(&self) -> (bool, bool) {
+        self.trigger_modifiers_for(
+            self.trigger.stop_source_sensor_id.as_deref(),
+            &self.trigger.stop_measurement,
+        )
+    }
+
+    /// Returns `(is_zeroed, is_inverted)` for a trigger source + measurement pair.
+    #[must_use]
+    pub fn trigger_modifiers_for(
+        &self,
+        source_sensor_id: Option<&str>,
+        meas: &str,
+    ) -> (bool, bool) {
+        let sensor = if let Some(sid) = source_sensor_id {
+            self.sensors.iter().find(|s| s.id == sid)
+        } else {
+            self.sensors
+                .iter()
+                .find(|s| s.connected && sensor_has_native_measurement(s, meas))
+        };
+        let Some(s) = sensor else {
+            return (false, false);
+        };
+        let zeroed = s.zero_offsets.contains_key(meas) || s.pending_zero;
+        let inverted = self.trigger_measurement_is_inverted(&s.id, meas);
+        (zeroed, inverted)
+    }
+
+    fn trigger_measurement_is_inverted(&self, sensor_id: &str, measurement: &str) -> bool {
+        let mut matched_any = false;
+        for g in &self.graphs {
+            if g.y_quantity == measurement
+                && (g.selected_sensor_ids.is_empty()
+                    || g.selected_sensor_ids.iter().any(|id| id == sensor_id))
+            {
+                matched_any = true;
+                if !g.inverted {
+                    return false;
+                }
             }
-            if let Some(&v) = values.get(&format!("{}:{}", s.id, self.trigger.measurement)) {
-                return Some(v);
-            }
         }
-        None
+        matched_any
+    }
+
+    fn extract_effective_measurement(
+        &self,
+        source_sensor_id: Option<&str>,
+        meas: &str,
+        values: &HashMap<String, f64>,
+    ) -> Option<f64> {
+        let (sensor_id, raw, zero) = if let Some(sid) = source_sensor_id {
+            let raw = values.get(&format!("{sid}:{meas}")).copied()?;
+            let zero = self
+                .sensors
+                .iter()
+                .find(|s| s.id == sid)
+                .and_then(|s| s.zero_offsets.get(meas).copied())
+                .unwrap_or(0.0);
+            (sid, raw, zero)
+        } else {
+            let mut found = None;
+            for s in &self.sensors {
+                if !s.connected {
+                    continue;
+                }
+                if let Some(&raw) = values.get(&format!("{}:{meas}", s.id)) {
+                    let zero = s.zero_offsets.get(meas).copied().unwrap_or(0.0);
+                    found = Some((s.id.as_str(), raw, zero));
+                    break;
+                }
+            }
+            found?
+        };
+
+        let mut val = raw - zero;
+        if self.trigger_measurement_is_inverted(sensor_id, meas) {
+            val = -val;
+        }
+        Some(val)
     }
 
     /// Evaluate all simulated sensors at timestamp `t`.
@@ -1883,6 +2135,118 @@ mod tests {
         m3.insert(format!("{sid}:Force"), 4.0);
         assert!(s.ingest_sample(0.75, m3));
         assert!(!s.recording);
+    }
+
+    #[test]
+    fn trigger_respects_zero_offset_pending_zero_and_graph_flip() {
+        let mut s = Session::new();
+        let sid = s.add_simulated_sensor(SimSensorKind::Force);
+        let gid = s.graphs[0].id;
+        s.graphs[0].y_quantity = "Force".into();
+        s.graphs[0].selected_sensor_ids = vec![sid.clone()];
+
+        // Arm pending_zero before recording (raw baseline = 22.18 N like real Force Accel)
+        s.zero_sensor(&sid);
+        // Flip the Force graph so pulling (lower raw N) displays as positive!
+        s.toggle_graph_inverted(gid);
+
+        s.trigger.start_trigger_enabled = true;
+        s.trigger.measurement = "Force".into();
+        s.trigger.edge = TriggerEdge::Rising;
+        s.trigger.threshold = 5.0;
+        assert_eq!(s.trigger_effective_modifiers(), (true, true));
+        s.begin_recording().unwrap();
+        assert!(s.trigger.waiting_for_trigger);
+
+        // Resting sample (raw 22.18 N) captures zero offset -> effective 0.0 N -> must NOT fire!
+        let mut rest = HashMap::new();
+        rest.insert(format!("{sid}:Force"), 22.18);
+        assert!(!s.ingest_sample(0.0, rest));
+        assert!(s.trigger.waiting_for_trigger);
+        assert_eq!(s.active_sample_count(), 0);
+
+        // Pushing (+10 N raw = 32.18 N -> -10.0 N flipped) -> must NOT fire on Rising +5 N!
+        let mut push = HashMap::new();
+        push.insert(format!("{sid}:Force"), 32.18);
+        assert!(!s.ingest_sample(0.1, push));
+        assert!(s.trigger.waiting_for_trigger);
+        assert_eq!(s.active_sample_count(), 0);
+
+        // Pulling (-6 N raw = 16.18 N -> +6.0 N flipped) -> crosses Rising +5 N and FIRES!
+        let mut pull = HashMap::new();
+        pull.insert(format!("{sid}:Force"), 16.18);
+        assert!(!s.ingest_sample(0.2, pull));
+        assert!(!s.trigger.waiting_for_trigger);
+        assert_eq!(s.active_sample_count(), 1);
+        assert!((s.active_run().samples[0].t - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn start_delay_and_stop_value_trigger_work_with_backward_compat_json() {
+        // Verify legacy v1 TriggerConfig JSON (missing new fields) still deserializes cleanly.
+        let legacy_json = r#"{
+            "start_trigger_enabled": true,
+            "source_sensor_id": null,
+            "measurement": "Force",
+            "edge": "Rising",
+            "threshold": 5.0,
+            "auto_stop_secs": null
+        }"#;
+        let legacy: TriggerConfig = serde_json::from_str(legacy_json).expect("legacy trigger json");
+        assert!(legacy.start_trigger_enabled);
+        assert_eq!(legacy.start_delay_secs, None);
+        assert!(!legacy.stop_trigger_enabled);
+
+        // Now test Start Delay (1.0 s) + Start Value (Rising 5 N) + Stop Value (Falling 1 N)
+        let mut s = Session::new();
+        let sid = s.add_simulated_sensor(SimSensorKind::Force);
+        s.trigger.start_delay_secs = Some(1.0);
+        s.trigger.start_trigger_enabled = true;
+        s.trigger.measurement = "Force".into();
+        s.trigger.edge = TriggerEdge::Rising;
+        s.trigger.threshold = 5.0;
+        s.trigger.stop_trigger_enabled = true;
+        s.trigger.stop_measurement = "Force".into();
+        s.trigger.stop_edge = TriggerEdge::Falling;
+        s.trigger.stop_threshold = 1.0;
+        assert!(s.trigger.is_any_enabled());
+
+        s.begin_recording().unwrap();
+        assert!(s.trigger.waiting_for_trigger);
+
+        let sample = |v: f64| {
+            let mut m = HashMap::new();
+            m.insert(format!("{sid}:Force"), v);
+            m
+        };
+
+        // Even high force during the 1.0 s start delay does NOT trigger early.
+        assert!(!s.ingest_sample(0.0, sample(8.0)));
+        assert!(!s.ingest_sample(0.5, sample(8.0)));
+        assert!(s.trigger.waiting_for_trigger);
+        assert_eq!(s.active_sample_count(), 0);
+
+        // After 1.0 s delay, resting 0.5 N still waits for Rising 5.0 N.
+        assert!(!s.ingest_sample(1.0, sample(0.5)));
+        assert!(s.trigger.waiting_for_trigger);
+
+        // Crosses Rising 5.0 N at raw_t=1.2 -> starts recording at t=0.0!
+        assert!(!s.ingest_sample(1.2, sample(6.0)));
+        assert!(!s.trigger.waiting_for_trigger);
+        assert!(s.recording);
+        assert_eq!(s.active_sample_count(), 1);
+        assert!((s.active_run().samples[0].t - 0.0).abs() < 1e-9);
+
+        // Still above 1.0 N -> keeps recording.
+        assert!(!s.ingest_sample(1.3, sample(2.0)));
+        assert!(s.recording);
+        assert_eq!(s.active_sample_count(), 2);
+
+        // Crosses Falling 1.0 N -> keeps the crossing sample and stops recording!
+        assert!(s.ingest_sample(1.4, sample(0.8)));
+        assert!(!s.recording);
+        assert_eq!(s.active_sample_count(), 3);
+        assert!((s.active_run().samples[2].t - 0.2).abs() < 1e-9);
     }
 
     #[test]

@@ -640,15 +640,89 @@ async fn run_actor(
                                         t_conn.elapsed().as_millis()
                                     ),
                                 );
-                                let payload = finish_connect(
+                                match finish_connect(
                                     dev,
                                     &mut devices,
                                     Arc::clone(&diag),
                                     dead_tx.clone(),
                                     emit.clone(),
                                 )
-                                .await;
-                                emit(BleEvent::Connected(payload));
+                                .await
+                                {
+                                    Ok(payload) => emit(BleEvent::Connected(payload)),
+                                    Err(drop_err) => {
+                                        // BlueZ occasionally drops a freshly opened BLE link right
+                                        // as GATT discovery / notify subscription finishes. Wait
+                                        // briefly for the radio to settle and retry once cleanly.
+                                        diag.log(
+                                            "CONN",
+                                            &format!(
+                                                "{name} ({address}): {drop_err}; waiting 500 ms and retrying once..."
+                                            ),
+                                        );
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        discovered.remove(&address);
+                                        let retry_dev =
+                                            PascoScanner::scan(None, Duration::from_secs(3))
+                                                .await
+                                                .ok()
+                                                .and_then(|list| {
+                                                    let mut matched = None;
+                                                    for item in list {
+                                                        if item.address == address {
+                                                            matched = Some(item.clone());
+                                                        }
+                                                        discovered
+                                                            .insert(item.address.clone(), item);
+                                                    }
+                                                    matched
+                                                });
+                                        let retry_res = match retry_dev {
+                                            Some(fresh) => match PascoDevice::connect(&fresh).await
+                                            {
+                                                Ok(d) => {
+                                                    finish_connect(
+                                                        d,
+                                                        &mut devices,
+                                                        Arc::clone(&diag),
+                                                        dead_tx.clone(),
+                                                        emit.clone(),
+                                                    )
+                                                    .await
+                                                }
+                                                Err(e) => Err(e.to_string()),
+                                            },
+                                            None => Err(drop_err),
+                                        };
+                                        match retry_res {
+                                            Ok(payload) => {
+                                                diag.log(
+                                                    "CONN",
+                                                    &format!(
+                                                        "Auto-retry succeeded for {} ({}) in {} ms total",
+                                                        payload.name,
+                                                        payload.address,
+                                                        t_conn.elapsed().as_millis()
+                                                    ),
+                                                );
+                                                emit(BleEvent::Connected(payload));
+                                            }
+                                            Err(err_msg) => {
+                                                diag.log(
+                                                    "CONN",
+                                                    &format!(
+                                                        "Auto-retry failed for {name} ({address}): {err_msg}"
+                                                    ),
+                                                );
+                                                emit(BleEvent::ConnectFailed {
+                                                    id: address,
+                                                    name,
+                                                    error: err_msg,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 diag.log(
@@ -681,15 +755,57 @@ async fn run_actor(
                                         t_conn.elapsed().as_millis()
                                     ),
                                 );
-                                let payload = finish_connect(
+                                match finish_connect(
                                     dev,
                                     &mut devices,
                                     Arc::clone(&diag),
                                     dead_tx.clone(),
                                     emit.clone(),
                                 )
-                                .await;
-                                emit(BleEvent::Connected(payload));
+                                .await
+                                {
+                                    Ok(payload) => emit(BleEvent::Connected(payload)),
+                                    Err(drop_err) => {
+                                        diag.log(
+                                            "CONN",
+                                            &format!(
+                                                "ConnectById {serial:?}: {drop_err}; waiting 500 ms and retrying once..."
+                                            ),
+                                        );
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        let retry_res = match PascoDevice::connect_by_id(&serial)
+                                            .await
+                                        {
+                                            Ok(d) => {
+                                                finish_connect(
+                                                    d,
+                                                    &mut devices,
+                                                    Arc::clone(&diag),
+                                                    dead_tx.clone(),
+                                                    emit.clone(),
+                                                )
+                                                .await
+                                            }
+                                            Err(e) => Err(e.to_string()),
+                                        };
+                                        match retry_res {
+                                            Ok(payload) => emit(BleEvent::Connected(payload)),
+                                            Err(err_msg) => {
+                                                diag.log(
+                                                    "CONN",
+                                                    &format!(
+                                                        "ConnectById auto-retry failed for {serial:?}: {err_msg}"
+                                                    ),
+                                                );
+                                                emit(BleEvent::ConnectFailed {
+                                                    id: serial.clone(),
+                                                    name: serial,
+                                                    error: err_msg,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 diag.log(
@@ -1442,8 +1558,16 @@ async fn finish_connect(
     diag: Arc<BleDiagLogger>,
     dead_tx: mpsc::UnboundedSender<DeadSensorNotice>,
     emit: impl Fn(BleEvent) + Clone + Send + 'static,
-) -> ConnectedSensor {
+) -> Result<ConnectedSensor, String> {
     let info = dev.info().clone();
+
+    // Verify the BLE transport is still alive after GATT discovery + notification subscription
+    // (BlueZ occasionally drops a fresh link right at the end of connection setup).
+    if !dev.is_connected().await {
+        let _ = dev.disconnect().await;
+        return Err("Bluetooth link dropped right after GATT setup".into());
+    }
+
     if diag.is_enabled() {
         log_device_gatt_diagnostics(&dev, &diag).await;
     }
@@ -1456,6 +1580,10 @@ async fn finish_connect(
         .map(|c| c.channel_id)
         .collect();
     for ch_id in ch_ids {
+        if !dev.is_connected().await {
+            let _ = dev.disconnect().await;
+            return Err("Bluetooth link dropped during factory calibration".into());
+        }
         match tokio::time::timeout(
             Duration::from_millis(1500),
             dev.read_factory_calibration(ch_id),
@@ -1470,13 +1598,21 @@ async fn finish_connect(
                 ),
             ),
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => diag.log(
-                "CAL",
-                &format!(
-                    "{} ({}): factory calibration skipped for channel {ch_id}: {e}",
-                    info.name, info.address
-                ),
-            ),
+            Ok(Err(e)) => {
+                diag.log(
+                    "CAL",
+                    &format!(
+                        "{} ({}): factory calibration skipped for channel {ch_id}: {e}",
+                        info.name, info.address
+                    ),
+                );
+                if !dev.is_connected().await {
+                    let _ = dev.disconnect().await;
+                    return Err(format!(
+                        "Bluetooth link dropped during factory calibration: {e}"
+                    ));
+                }
+            }
             Err(_) => diag.log(
                 "CAL",
                 &format!(
@@ -1485,6 +1621,11 @@ async fn finish_connect(
                 ),
             ),
         }
+    }
+
+    if !dev.is_connected().await {
+        let _ = dev.disconnect().await;
+        return Err("Bluetooth link dropped before completing setup".into());
     }
 
     let battery_level = dev.battery_level().await.ok().flatten();
@@ -1550,7 +1691,7 @@ async fn finish_connect(
         },
     );
 
-    ConnectedSensor {
+    Ok(ConnectedSensor {
         id,
         address: info.address,
         name: info.name,
@@ -1559,7 +1700,7 @@ async fn finish_connect(
         battery_level,
         measurements,
         channels,
-    }
+    })
 }
 
 /// Dump complete GATT services/characteristics, Device Information strings, and safe read-only
@@ -1636,6 +1777,10 @@ async fn log_device_gatt_diagnostics(dev: &PascoDevice, diag: &BleDiagLogger) {
                 }
                 Err(e) => {
                     diag.log("GATT", &format!("      read({uuid_str}) -> ERROR: {e}"));
+                    if !dev.is_connected().await {
+                        diag.log("GATT", "      stopping GATT probe: device disconnected");
+                        return;
+                    }
                 }
             }
         }

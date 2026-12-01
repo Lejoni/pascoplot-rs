@@ -2,30 +2,43 @@
 
 A standalone, pure-Rust, cross-platform wireless sensor plotter for **PASCO Scientific** BLE sensors — targeting **Modern Linux (Wayland), Windows, and macOS** with **zero Python or Qt dependencies**.
 
-Powered directly by [`pascorust`](../pascorust) for native BLE communication and built with the **ArtCraft UI pattern** (`egui` + `eframe` + `wgpu` + custom GPU-accelerated `PlotCanvas`).
+Powered directly by [`pascorust`](https://crates.io/crates/pascorust) ([GitHub](https://github.com/Lejoni/pascorust)) for native BLE communication and built with the **ArtCraft UI pattern** (`egui` + `eframe` + `wgpu` + custom GPU-accelerated `PlotCanvas`).
+
+> New to PascoPlot? Read the **[User Manual](MANUAL.md)** (also built directly into the app via **Manual** or **`F1`** in a separate window).
 
 ## Features
 
-- **Native Cross-Platform PASCO BLE**: Direct in-process BLE scanning and concurrent multi-sensor streaming (5 / 10 / 20 / 50 / 100 Hz) with GATT Battery Level display via `pascorust` + `btleplug`.
+- **Native Cross-Platform PASCO BLE**: Direct in-process BLE scanning and high-rate native periodic push streaming (`5`–`500 Hz`, verified up to `250 Hz` across 3 channels simultaneously and `500 Hz` single-channel), automatic on-chip factory calibration loading, transient drop recovery, and battery display via `pascorust` + `btleplug`.
 - **Synchronized Multi-Graph Plotting (1–4 Graphs)**:
   - Arbitrary X and Y quantities, same-type multi-sensor overlay toggle chips, live top-right readouts, synchronized crosshairs.
-  - **Pan (`P`)** & **Range Select (`R` / `Shift`+drag)** tools, pointer-centered scroll zoom (`Shift` X-only, `Ctrl` Y-only), **direct drag on X/Y axis scale numbers**, `Lock X` / `Lock Y`, and `0` / double-click auto-fit.
+  - **Pan (`P`)** & **Range Select (`R` / `Shift`+drag)** tools, pointer-centered scroll zoom (`Shift` X-only, `Ctrl` Y-only), **direct drag on X/Y axis scale numbers**, `Lock X` / `Lock Y`, **`Follow`** live-scrolling window, per-graph **`± Flip`**, and `0` / double-click auto-fit.
 - **Multi-Run Recording & Comparison**: Starting a new recording preserves previous runs (`Run 1`, `Run 2`, ...) so trials can be toggled and compared directly on the same graphs.
 - **Built-in Simulation & TI-84 Custom Functions (`M` / `Y`)**: 5 simulated PASCO sensors (`motion`, `smart_cart`, `force`, `temperature`, `voltage`) plus TI-84 expressions (`5e^(-0.3x)cos(3x)`, implicit multiplication) and `+5 s` burst generation (`F`).
 - **Live Calculated Columns (`K`)**: Define derived formulas referencing real sensor quantities (e.g. `0.5 * 0.25 * Velocity^2`, `Voltage * Current`).
-- **Recording Triggers & Auto-Stop**: Arm start triggers on rising/falling threshold crossings and configure automatic stop durations.
+- **Start & Stop Triggers (Time & Value)**: Configure start delays, rising/falling start thresholds, fixed-duration auto-stop, and rising/falling stop thresholds—with a large projector-friendly centered countdown / armed readout overlay.
+- **Built-in User Manual (`F1`)**: Opens the embedded [User Manual](MANUAL.md) in an independent OS window so teachers and students can keep it on another monitor or workspace, complete with category navigation and `Ctrl+F` search.
 - **Curve Analysis, Kinematics & Signal Processing**:
   - Exact 3-point Lagrange 1st & 2nd derivatives for non-uniform BLE timestamps.
   - Optional Moving Average (3/5) and Savitzky–Golay (5/7) smoothing.
   - **Stats**, **LinReg**, **QuadReg**, **ExpReg**, **PowerReg**, **SineReg** ($a\sin(bx+c)+d$), **Inverse** ($a/x+b$), **Inverse²** ($a/x^2+b$), **Integral** ($\int y\,dx$ shaded), **Instantaneous Tangent Slope**, and **FFT Frequency Spectrum**.
-- **Dynamic Tiling & Tabbed Workspace**: One-click layout presets (**Stack**, **Columns**, **Grid**, **Tabs**), drag-and-drop pane splitting/tabbing, resizable dividers, per-pane **Max / Restore** (`Esc`), and a dockable virtualized **Data Table (`T`)** with one-click TSV copy.
-- **Project Save & Lab-Report Export**: Atomic CSV import/export (backwards-compatible with C++ `pascoplot`), `.pascoplot` session save/load (preserving sensors, runs, graphs, AND your exact tiling/tab layout), and standalone vector **SVG** + high-DPI **PNG** graph exports via native `rfd` dialogs (Wayland XDG portal, macOS, Windows).
+- **Dynamic Tiling & Tabbed Workspace**: One-click layout presets (**Stack**, **Columns**, **Grid**, **Tabs**), drag-and-drop pane splitting/tabbing, resizable dividers, per-pane **Max / Restore** (`Esc`), hideable Sensors sidebar (`B`) with projector font scaling (`Aa`), and a dockable virtualized **Data Table (`T`)** with one-click TSV copy.
+- **Project Save & Lab-Report Export**: Atomic CSV import/export (backwards-compatible with C++ `pascoplot`), versioned `.pascoplot` session save/load (remembering your last folder and preserving sensors, runs, graphs, and tiling layout), and standalone vector **SVG** + high-DPI **PNG** graph exports via native `rfd` dialogs (Wayland XDG portal, macOS, Windows).
 - **Contextual `//code.Node` & `//control.Node` Drawer**: Automatically reveals interactive 5×5 LED matrix, icon presets, RGB LED, speaker, stepper, servo, power output board, and greenhouse light controls when connected.
 - **Cross-Platform Theming + Gated Omarchy Live-Sync**: Follows OS Dark/Light mode on Wayland/Windows/macOS (with `Auto`/`Dark`/`Light` override), and automatically matches Omarchy `colors.toml` + Hyprland corner rounding live when running on Omarchy Linux — with zero background threads or sockets spawned on other systems.
 
-## Build & Install
+## Download Pre-Built Releases
 
-> **Prerequisite**: Rust `1.85+` (`rustup`) and the sibling [`pascorust`](../pascorust) crate placed next to `pascoplot-rs`.
+Pre-built binaries for **Linux (`x86_64`)**, **Windows (`x86_64`)**, and **macOS (Apple Silicon `arm64`)** are attached to every tag on the [GitHub Releases](https://github.com/Lejoni/pascoplot-rs/releases) page:
+
+- **Linux:** extract `pascoplot-v*-linux-x86_64.tar.gz` and run `./scripts/install-linux.sh --no-build` (or run `./pascoplot` directly).
+- **Windows:** extract `pascoplot-v*-windows-x86_64.zip` and run `.\scripts\install-windows.ps1 -NoBuild` in PowerShell (or run `pascoplot.exe` directly).
+  - *First run (unsigned binary):* If Windows Defender SmartScreen shows **"Windows protected your PC"**, click **More info → Run anyway**.
+- **macOS:** extract `pascoplot-v*-macos-arm64.zip` and drag `PascoPlot.app` into **Applications**.
+  - *First run (unsigned binary):* Right-click `PascoPlot.app` → **Open** → **Open** (or remove the quarantine flag via `xattr -dr com.apple.quarantine /Applications/PascoPlot.app`).
+
+## Build from Source
+
+> **Prerequisite**: Rust `1.85+` (`rustup`). `pascorust` is fetched automatically from `crates.io`.
 
 ### Linux (Omarchy, Arch, Debian/Ubuntu, Fedora, openSUSE)
 

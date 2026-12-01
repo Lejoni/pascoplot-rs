@@ -27,6 +27,8 @@ pub struct DialogState {
     pub calc_formula: String,
 
     pub show_trigger: bool,
+    pub start_delay_enabled: bool,
+    pub start_delay_secs: f64,
     pub auto_stop_enabled: bool,
     pub auto_stop_secs: f64,
 
@@ -75,6 +77,7 @@ pub struct DialogActions {
     pub connect_by_id: Option<String>,
     pub confirm_quit: bool,
     pub export_before_quit: bool,
+    pub open_manual: bool,
 }
 
 /// Render any open modals and apply edits directly to `session`.
@@ -418,87 +421,254 @@ pub fn show_dialogs(
         }
     }
 
-    // 5. Recording Trigger & Auto-Stop
+    // 5. Recording Triggers (Start & Stop — Time and/or Value)
     if state.show_trigger {
         let mut open = true;
-        Window::new("Recording Trigger & Auto-Stop")
+        Window::new("Recording Triggers")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.checkbox(
-                    &mut session.trigger.start_trigger_enabled,
-                    "Arm start trigger on threshold crossing",
+                ui.set_min_width(340.0);
+
+                // --- START CONDITIONS ---
+                ui.label(
+                    RichText::new("Start Recording")
+                        .strong()
+                        .size(13.5)
+                        .color(theme.accent),
                 );
-                ui.add_enabled_ui(session.trigger.start_trigger_enabled, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Measurement:");
-                        egui::ComboBox::from_id_salt("trigger_meas")
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .selected_text(format_quantity_name(&session.trigger.measurement))
-                            .show_ui(ui, |ui| {
-                                for q in &session.quantities {
-                                    if q.key != "time" && !q.is_calculated {
-                                        ui.selectable_value(
-                                            &mut session.trigger.measurement,
-                                            q.key.clone(),
-                                            format_quantity_name(&q.key),
-                                        );
-                                    }
-                                }
-                            });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Edge:");
-                        ui.radio_value(
-                            &mut session.trigger.edge,
-                            TriggerEdge::Rising,
-                            "Rising (≥)",
-                        );
-                        ui.radio_value(
-                            &mut session.trigger.edge,
-                            TriggerEdge::Falling,
-                            "Falling (≤)",
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Threshold:");
-                        ui.add(egui::DragValue::new(&mut session.trigger.threshold).speed(0.1));
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut state.start_delay_enabled, "Delay start by:")
+                        .changed()
+                    {
+                        if state.start_delay_enabled && state.start_delay_secs <= 0.0 {
+                            state.start_delay_secs = 2.0;
+                        }
+                        session.trigger.start_delay_secs = if state.start_delay_enabled {
+                            Some(state.start_delay_secs)
+                        } else {
+                            None
+                        };
+                    }
+                    ui.add_enabled_ui(state.start_delay_enabled, |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut state.start_delay_secs)
+                                    .range(0.1..=3600.0)
+                                    .speed(0.1)
+                                    .suffix(" s"),
+                            )
+                            .changed()
+                        {
+                            session.trigger.start_delay_secs = Some(state.start_delay_secs);
+                        }
                     });
                 });
 
-                ui.separator();
-                if ui
-                    .checkbox(&mut state.auto_stop_enabled, "Auto-stop after duration (s)")
-                    .changed()
-                {
-                    if state.auto_stop_enabled && state.auto_stop_secs <= 0.0 {
-                        state.auto_stop_secs = 5.0;
-                    }
-                    session.trigger.auto_stop_secs = if state.auto_stop_enabled {
-                        Some(state.auto_stop_secs)
-                    } else {
-                        None
-                    };
-                }
-                ui.add_enabled_ui(state.auto_stop_enabled, |ui| {
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut state.auto_stop_secs)
-                                .range(0.5..=3600.0)
-                                .suffix(" s"),
-                        )
-                        .changed()
-                    {
-                        session.trigger.auto_stop_secs = Some(state.auto_stop_secs);
-                    }
+                ui.checkbox(
+                    &mut session.trigger.start_trigger_enabled,
+                    "Wait for value threshold",
+                );
+                ui.add_enabled_ui(session.trigger.start_trigger_enabled, |ui| {
+                    ui.indent("start_val_trig", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Measurement:");
+                            egui::ComboBox::from_id_salt("trigger_meas")
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selected_text(format_quantity_name(&session.trigger.measurement))
+                                .show_ui(ui, |ui| {
+                                    for q in &session.quantities {
+                                        if q.key != "time" && !q.is_calculated {
+                                            ui.selectable_value(
+                                                &mut session.trigger.measurement,
+                                                q.key.clone(),
+                                                format_quantity_name(&q.key),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Edge:");
+                            ui.radio_value(
+                                &mut session.trigger.edge,
+                                TriggerEdge::Rising,
+                                "Rising (≥)",
+                            );
+                            ui.radio_value(
+                                &mut session.trigger.edge,
+                                TriggerEdge::Falling,
+                                "Falling (≤)",
+                            );
+                        });
+                        let trigger_unit = session
+                            .find_quantity(&session.trigger.measurement)
+                            .map(|q| q.unit.clone())
+                            .unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.label("Threshold:");
+                            let mut drag =
+                                egui::DragValue::new(&mut session.trigger.threshold).speed(0.1);
+                            if !trigger_unit.is_empty() {
+                                drag = drag.suffix(format!(" {trigger_unit}"));
+                            }
+                            ui.add(drag);
+                        });
+                        let (zeroed, inverted) = session.trigger_effective_modifiers();
+                        let note = match (zeroed, inverted) {
+                            (true, true) => "Matches displayed graph (Zeroed, ± Flipped)",
+                            (true, false) => "Matches displayed graph (Zeroed)",
+                            (false, true) => "Matches displayed graph (± Flipped)",
+                            (false, false) => {
+                                "Uses displayed value (click Zero on sensor card if offset at rest)"
+                            }
+                        };
+                        ui.label(RichText::new(note).size(11.0).color(theme.muted));
+                    });
                 });
 
                 ui.add_space(6.0);
-                if ui.button("Done").clicked() {
-                    state.show_trigger = false;
-                }
+                ui.separator();
+                ui.add_space(4.0);
+
+                // --- STOP CONDITIONS ---
+                ui.label(
+                    RichText::new("Stop Recording")
+                        .strong()
+                        .size(13.5)
+                        .color(theme.accent),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut state.auto_stop_enabled, "Stop after duration:")
+                        .changed()
+                    {
+                        if state.auto_stop_enabled && state.auto_stop_secs <= 0.0 {
+                            state.auto_stop_secs = 5.0;
+                        }
+                        session.trigger.auto_stop_secs = if state.auto_stop_enabled {
+                            Some(state.auto_stop_secs)
+                        } else {
+                            None
+                        };
+                    }
+                    ui.add_enabled_ui(state.auto_stop_enabled, |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut state.auto_stop_secs)
+                                    .range(0.1..=3600.0)
+                                    .speed(0.1)
+                                    .suffix(" s"),
+                            )
+                            .changed()
+                        {
+                            session.trigger.auto_stop_secs = Some(state.auto_stop_secs);
+                        }
+                    });
+                });
+
+                ui.checkbox(
+                    &mut session.trigger.stop_trigger_enabled,
+                    "Stop on value threshold",
+                );
+                ui.add_enabled_ui(session.trigger.stop_trigger_enabled, |ui| {
+                    ui.indent("stop_val_trig", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Measurement:");
+                            egui::ComboBox::from_id_salt("stop_trigger_meas")
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selected_text(format_quantity_name(
+                                    &session.trigger.stop_measurement,
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for q in &session.quantities {
+                                        if q.key != "time" && !q.is_calculated {
+                                            ui.selectable_value(
+                                                &mut session.trigger.stop_measurement,
+                                                q.key.clone(),
+                                                format_quantity_name(&q.key),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Edge:");
+                            ui.radio_value(
+                                &mut session.trigger.stop_edge,
+                                TriggerEdge::Rising,
+                                "Rising (≥)",
+                            );
+                            ui.radio_value(
+                                &mut session.trigger.stop_edge,
+                                TriggerEdge::Falling,
+                                "Falling (≤)",
+                            );
+                        });
+                        let stop_unit = session
+                            .find_quantity(&session.trigger.stop_measurement)
+                            .map(|q| q.unit.clone())
+                            .unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.label("Threshold:");
+                            let mut drag =
+                                egui::DragValue::new(&mut session.trigger.stop_threshold)
+                                    .speed(0.1);
+                            if !stop_unit.is_empty() {
+                                drag = drag.suffix(format!(" {stop_unit}"));
+                            }
+                            ui.add(drag);
+                        });
+                        let (zeroed, inverted) = session.stop_trigger_effective_modifiers();
+                        let note = match (zeroed, inverted) {
+                            (true, true) => "Matches displayed graph (Zeroed, ± Flipped)",
+                            (true, false) => "Matches displayed graph (Zeroed)",
+                            (false, true) => "Matches displayed graph (± Flipped)",
+                            (false, false) => "Stops when the displayed value crosses threshold",
+                        };
+                        ui.label(RichText::new(note).size(11.0).color(theme.muted));
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Start waits for delay then threshold; Stop fires on whichever happens first.",
+                        )
+                        .size(11.0)
+                        .color(theme.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            session.trigger.is_any_enabled(),
+                            egui::Button::new("Clear All Triggers"),
+                        )
+                        .clicked()
+                    {
+                        session.trigger.clear_all();
+                        state.start_delay_enabled = false;
+                        state.auto_stop_enabled = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Done").clicked() {
+                            state.show_trigger = false;
+                        }
+                    });
+                });
             });
         if !open {
             state.show_trigger = false;
@@ -610,6 +780,7 @@ pub fn show_dialogs(
                             ("F", "Generate 5 s of simulated data"),
                             ("C", "Clear active run data"),
                             ("E", "Export CSV"),
+                            ("F1", "Open or close the User Manual window"),
                             ("?", "Toggle this shortcuts overlay"),
                             ("Q", "Quit"),
                         ] {
@@ -618,8 +789,16 @@ pub fn show_dialogs(
                             ui.end_row();
                         }
                     });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open User Manual (F1)").clicked() {
+                        actions.open_manual = true;
+                    }
+                });
             });
-        if !open {
+        if !open || actions.open_manual {
             state.show_shortcuts = false;
         }
     }

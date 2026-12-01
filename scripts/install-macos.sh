@@ -111,16 +111,15 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "error: Xcode Command Line Tools not found. Install via: xcode-select --install" >&2
     exit 1
   fi
-  if [[ ! -d "$ROOT/../pascorust" ]]; then
-    echo "error: sibling crate '../pascorust' not found next to '$ROOT'." >&2
-    exit 1
-  fi
 
   echo "Building PascoPlot (release)..."
   (cd "$ROOT" && cargo build --release --bin pascoplot)
 fi
 
 BIN_PATH="$ROOT/target/release/pascoplot"
+if [[ ! -x "$BIN_PATH" && -x "$ROOT/pascoplot" ]]; then
+  BIN_PATH="$ROOT/pascoplot"
+fi
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "error: release binary not found at '$BIN_PATH'." >&2
   exit 1

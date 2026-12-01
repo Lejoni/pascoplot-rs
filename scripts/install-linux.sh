@@ -130,12 +130,6 @@ check_prereqs() {
     print_linux_dep_hint
     exit 1
   fi
-
-  if [[ ! -d "$ROOT/../pascorust" ]]; then
-    echo "error: sibling crate '../pascorust' not found next to '$ROOT'." >&2
-    echo "       Clone or place 'pascorust' beside 'pascoplot-rs' before building." >&2
-    exit 1
-  fi
 }
 
 BIN_PATH="$ROOT/target/release/pascoplot"
@@ -145,8 +139,11 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
   echo "Building PascoPlot (release)..."
   (cd "$ROOT" && cargo build --release --bin pascoplot)
 else
+  if [[ ! -x "$BIN_PATH" && -x "$ROOT/pascoplot" ]]; then
+    BIN_PATH="$ROOT/pascoplot"
+  fi
   if [[ ! -x "$BIN_PATH" ]]; then
-    echo "error: --no-build was set, but '$BIN_PATH' does not exist." >&2
+    echo "error: --no-build was set, but neither '$ROOT/target/release/pascoplot' nor '$ROOT/pascoplot' exists." >&2
     exit 1
   fi
 fi

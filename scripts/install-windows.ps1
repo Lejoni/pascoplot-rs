@@ -131,12 +131,6 @@ Install Rust via https://rustup.rs (with the Visual Studio C++ Build Tools workl
         exit 1
     }
 
-    $PascoRustDir = Join-Path (Split-Path $Root -Parent) "pascorust"
-    if (-not (Test-Path $PascoRustDir)) {
-        Write-Error "Sibling crate '..\pascorust' not found next to '$Root'. Place 'pascorust' beside 'pascoplot-rs' before building."
-        exit 1
-    }
-
     Write-Host "Building PascoPlot (release)..."
     Push-Location $Root
     try {
@@ -150,6 +144,12 @@ Install Rust via https://rustup.rs (with the Visual Studio C++ Build Tools workl
 }
 
 $BinSrc = Join-Path $Root "target\release\pascoplot.exe"
+if (-not (Test-Path $BinSrc)) {
+    $AltBin = Join-Path $Root "pascoplot.exe"
+    if (Test-Path $AltBin) {
+        $BinSrc = $AltBin
+    }
+}
 if (-not (Test-Path $BinSrc)) {
     Write-Error "Release binary not found at '$BinSrc'."
     exit 1

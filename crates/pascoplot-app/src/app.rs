@@ -12,13 +12,14 @@ use pascoplot_core::io::{
     export_csv, export_graph_png, export_graph_svg, import_csv, load_project, save_project,
 };
 use pascoplot_core::{
-    InteractionMode, MAX_GRAPHS, NodeKind, SensorState, Session, SimSensorKind,
-    format_quantity_label,
+    InteractionMode, MAX_GRAPHS, NodeKind, SensorState, Session, SimSensorKind, TriggerEdge,
+    format_quantity_label, format_quantity_name,
 };
 
 use crate::settings::{MAX_PLOT_FONT_SCALE, MIN_PLOT_FONT_SCALE, UserSettings};
 use crate::theme::{AppTheme, ThemePreference, contrast_fg};
 use crate::ui::dialogs::{DialogState, show_dialogs};
+use crate::ui::manual::{ManualState, show_manual_window};
 use crate::ui::node_drawer::{NodeDrawerState, show_node_drawer};
 use crate::ui::plot_canvas::PlotDragState;
 use crate::ui::widgets::{
@@ -41,6 +42,8 @@ pub struct StartupArgs {
     pub simulate: Vec<SimSensorKind>,
     /// Initial sample rate in Hz.
     pub rate_hz: Option<u32>,
+    /// Pre-rasterized app icon shared with secondary OS windows (e.g. User Manual).
+    pub window_icon: Option<Arc<egui::IconData>>,
 }
 
 /// Result delivered back to the UI thread when an async native file dialog completes.
@@ -88,6 +91,8 @@ pub struct PascoPlotApp {
     omarchy_watcher: Option<OmarchyWatcher>,
 
     dialogs: DialogState,
+    manual: ManualState,
+    window_icon: Option<Arc<egui::IconData>>,
     node_drawer: NodeDrawerState,
     drag_states: HashMap<usize, PlotDragState>,
     workspace: WorkspaceLayout,
@@ -195,6 +200,8 @@ impl PascoPlotApp {
             #[cfg(target_os = "linux")]
             omarchy_watcher,
             dialogs: DialogState::default(),
+            manual: ManualState::default(),
+            window_icon: startup.window_icon,
             node_drawer: NodeDrawerState::default(),
             drag_states: HashMap::new(),
             workspace,
@@ -505,6 +512,17 @@ impl PascoPlotApp {
                     push_qty(&self.session.trigger.measurement);
                 }
             }
+            if self.session.trigger.stop_trigger_enabled {
+                let stop_matches = self
+                    .session
+                    .trigger
+                    .stop_source_sensor_id
+                    .as_deref()
+                    .is_none_or(|sid| sid == s.id);
+                if stop_matches {
+                    push_qty(&self.session.trigger.stop_measurement);
+                }
+            }
 
             if !needed.is_empty() {
                 map.insert(s.id.clone(), needed);
@@ -583,7 +601,37 @@ impl PascoPlotApp {
     }
 
     fn open_trigger_dialog(&mut self) {
-        self.dialogs.auto_stop_enabled = self.session.trigger.auto_stop_secs.is_some();
+        // Default start/stop trigger measurement to a real available measurement if the
+        // current one isn't present on any connected sensor.
+        let valid_meas: Vec<String> = self
+            .session
+            .quantities
+            .iter()
+            .filter(|q| q.key != "time" && !q.is_calculated)
+            .map(|q| q.key.clone())
+            .collect();
+        if let Some(first) = valid_meas.first() {
+            if !valid_meas
+                .iter()
+                .any(|k| k == &self.session.trigger.measurement)
+            {
+                self.session.trigger.measurement = first.clone();
+            }
+            if !valid_meas
+                .iter()
+                .any(|k| k == &self.session.trigger.stop_measurement)
+            {
+                self.session.trigger.stop_measurement = first.clone();
+            }
+        }
+        self.dialogs.start_delay_enabled = self
+            .session
+            .trigger
+            .start_delay_secs
+            .is_some_and(|s| s > 0.0);
+        self.dialogs.start_delay_secs = self.session.trigger.start_delay_secs.unwrap_or(2.0);
+        self.dialogs.auto_stop_enabled =
+            self.session.trigger.auto_stop_secs.is_some_and(|s| s > 0.0);
         self.dialogs.auto_stop_secs = self.session.trigger.auto_stop_secs.unwrap_or(5.0);
         self.dialogs.show_trigger = true;
     }
@@ -785,6 +833,12 @@ impl PascoPlotApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
+        if ctx.input(|i| {
+            i.key_pressed(Key::F1) && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt
+        }) {
+            self.manual.toggle();
+            return;
+        }
         if self.dialogs.any_open() || ctx.wants_keyboard_input() {
             return;
         }
@@ -1243,15 +1297,11 @@ impl eframe::App for PascoPlotApp {
                             }
                             if cols[2]
                                 .add(
-                                    egui::Button::new(
-                                        if self.session.trigger.start_trigger_enabled
-                                            || self.session.trigger.auto_stop_secs.is_some()
-                                        {
-                                            "Trigger *"
-                                        } else {
-                                            "Trigger"
-                                        },
-                                    )
+                                    egui::Button::new(if self.session.trigger.is_any_enabled() {
+                                        "Trigger *"
+                                    } else {
+                                        "Trigger"
+                                    })
                                     .min_size(egui::vec2(cols[2].available_width(), 28.0)),
                                 )
                                 .clicked()
@@ -1579,9 +1629,7 @@ impl eframe::App for PascoPlotApp {
                         if ui.button("Clear").clicked() {
                             self.session.clear_active_run();
                         }
-                        let trig_lbl = if self.session.trigger.start_trigger_enabled
-                            || self.session.trigger.auto_stop_secs.is_some()
-                        {
+                        let trig_lbl = if self.session.trigger.is_any_enabled() {
                             "Trigger *"
                         } else {
                             "Trigger"
@@ -1670,8 +1718,18 @@ impl eframe::App for PascoPlotApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("?").clicked() {
+                        if ui
+                            .button("?")
+                            .on_hover_text("Keyboard shortcuts (?)")
+                            .clicked()
+                        {
                             self.dialogs.show_shortcuts = !self.dialogs.show_shortcuts;
+                        }
+                        if toggle_button(ui, &theme, "Manual", self.manual.open)
+                            .on_hover_text("Open User Manual in a separate window (F1)")
+                            .clicked()
+                        {
+                            self.manual.toggle();
                         }
                         let plot_pct = (self.settings.plot_font_scale * 100.0).round() as i32;
                         let font_btn_label = if plot_pct == 100 {
@@ -1864,6 +1922,7 @@ impl eframe::App for PascoPlotApp {
                 }
 
                 // Dynamic Tiling & Tabbed Workspace (or single Maximized pane)
+                let workspace_rect = ui.available_rect_before_wrap();
                 let actions = if let Some(max_pane) = self.workspace.maximized {
                     let mut acts = WorkspaceActions::default();
                     render_pane_contents(
@@ -1890,6 +1949,18 @@ impl eframe::App for PascoPlotApp {
                     behavior.actions
                 };
 
+                // Large projector-friendly countdown / armed trigger overlay centered over the
+                // graphs area. Disappears immediately when recording starts or stops.
+                if self.session.recording && self.session.trigger.waiting_for_trigger {
+                    show_armed_trigger_overlay(
+                        ctx,
+                        workspace_rect,
+                        &theme,
+                        &self.session,
+                        self.settings.plot_font_scale,
+                    );
+                }
+
                 if let Some(gid) = actions.remove_graph {
                     self.session.remove_graph(gid);
                     self.workspace.remove_pane(WorkspacePane::Graph(gid));
@@ -1915,11 +1986,121 @@ impl eframe::App for PascoPlotApp {
         if dlg_actions.export_before_quit {
             self.export_csv_dialog();
         }
+        if dlg_actions.open_manual {
+            self.manual.open_window(None);
+        }
         if dlg_actions.confirm_quit {
             self.session.dirty = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+
+        // Separate OS Window: Built-in User Manual (`F1` / `Manual` button)
+        show_manual_window(ctx, &theme, &mut self.manual, self.window_icon.clone());
     }
+}
+
+fn show_armed_trigger_overlay(
+    ctx: &Context,
+    workspace_rect: egui::Rect,
+    theme: &AppTheme,
+    session: &Session,
+    plot_font_scale: f32,
+) {
+    let scale = plot_font_scale.clamp(1.0, 1.8);
+    let trig = &session.trigger;
+    let meas_name = format_quantity_name(&trig.measurement);
+    let unit = session
+        .find_quantity(&trig.measurement)
+        .map(|q| q.unit.as_str())
+        .unwrap_or("");
+    let unit_suffix = if unit.is_empty() {
+        String::new()
+    } else {
+        format!(" {unit}")
+    };
+    let edge_sym = match trig.edge {
+        TriggerEdge::Rising => "≥",
+        TriggerEdge::Falling => "≤",
+    };
+
+    egui::Area::new(egui::Id::new("armed_trigger_overlay"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(workspace_rect.center())
+        .pivot(egui::Align2::CENTER_CENTER)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(theme.card)
+                .stroke(egui::Stroke::new(2.0_f32, theme.accent))
+                .corner_radius(egui::CornerRadius::same(
+                    (theme.corner_radius.round() as u8).max(8),
+                ))
+                .inner_margin(egui::Margin::symmetric(34, 22))
+                .shadow(egui::Shadow {
+                    offset: [0, 6],
+                    blur: 20,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(if theme.is_light { 45 } else { 130 }),
+                })
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if let Some(rem) = trig.delay_remaining_secs {
+                            ui.label(
+                                RichText::new("STARTING IN")
+                                    .size(14.0 * scale)
+                                    .strong()
+                                    .color(theme.muted),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("{rem:.1} s"))
+                                    .monospace()
+                                    .strong()
+                                    .size(54.0 * scale)
+                                    .color(theme.accent),
+                            );
+                            if trig.start_trigger_enabled {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Then waiting for {meas_name} {edge_sym} {:.2}{unit_suffix}",
+                                        trig.threshold
+                                    ))
+                                    .size(14.0 * scale)
+                                    .color(theme.foreground),
+                                );
+                            }
+                        } else if trig.start_trigger_enabled {
+                            ui.label(
+                                RichText::new("ARMED — WAITING FOR")
+                                    .size(14.0 * scale)
+                                    .strong()
+                                    .color(theme.muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{meas_name} {edge_sym} {:.2}{unit_suffix}",
+                                    trig.threshold
+                                ))
+                                .monospace()
+                                .strong()
+                                .size(30.0 * scale)
+                                .color(theme.accent),
+                            );
+                            if let Some(cur) = trig.prev_value {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("Current: {cur:.2}{unit_suffix}"))
+                                        .monospace()
+                                        .size(16.0 * scale)
+                                        .color(theme.foreground),
+                                );
+                            }
+                        }
+                    });
+                });
+        });
 }
 
 fn open_folder_in_file_manager(dir: &std::path::Path) {

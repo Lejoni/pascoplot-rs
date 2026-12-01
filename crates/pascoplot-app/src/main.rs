@@ -74,10 +74,13 @@ fn main() -> eframe::Result<()> {
         .filter_map(|s| SimSensorKind::from_cli(s))
         .collect();
 
+    let window_icon = load_window_icon();
+
     let startup = StartupArgs {
         file: cli.file,
         simulate,
         rate_hz: cli.rate,
+        window_icon: window_icon.clone(),
     };
 
     // Keep a Tokio runtime entered on the main thread so async XDG Desktop Portal / zbus
@@ -94,7 +97,7 @@ fn main() -> eframe::Result<()> {
         .with_title("PascoPlot")
         .with_inner_size([1180.0, 780.0])
         .with_min_inner_size([820.0, 540.0]);
-    if let Some(icon) = load_window_icon() {
+    if let Some(icon) = window_icon {
         viewport = viewport.with_icon(icon);
     }
 

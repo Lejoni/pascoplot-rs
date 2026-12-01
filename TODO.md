@@ -4,7 +4,7 @@
 - [x] Rework Sensors sidebar, to be hideable and maybe resizeable.
 - [x] Implement PASCO native periodic push streaming (>20 Hz across all channels simultaneously) — *verified on Force Accel hardware up to 250 Hz × 3 channels (4 graphs) and 500 Hz × 1 channel, plus automatic on-chip factory calibration loading*.
 - [x] Publish `pascorust` to GitHub + `crates.io` and switch `pascoplot-rs` from local `path` dependency to `crates.io` version.
-- [ ] Publish `pascoplot-rs` to GitHub with automated cross-platform GitHub Actions CI & Releases (Linux, Windows, macOS).
+- [x] Publish `pascoplot-rs` to GitHub with automated cross-platform GitHub Actions CI & Releases (Linux, Windows, macOS).
 
 ---
 
