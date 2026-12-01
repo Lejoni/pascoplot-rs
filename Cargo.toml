@@ -19,7 +19,7 @@ eframe = { version = "0.31", default-features = false, features = ["wgpu", "wayl
 egui = "0.31"
 egui_tiles = "0.12"
 notify = "8"
-pascorust = { path = "../pascorust", features = ["serde"] }
+pascorust = { version = "0.3", features = ["serde"] }
 resvg = "0.45"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 rustfft = "6"

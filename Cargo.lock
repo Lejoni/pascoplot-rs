@@ -2599,6 +2599,8 @@ dependencies = [
 [[package]]
 name = "pascorust"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb6ed0ad436ad8e647408f551a2c3712c8d97688af6c49278ed49ab78d13eb6b"
 dependencies = [
  "btleplug",
  "futures",
