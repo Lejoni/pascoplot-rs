@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use egui::{CentralPanel, Context, Key, RichText, ScrollArea, SidePanel, TopBottomPanel};
-use pascoplot_ble::{BleCommand, BleEvent, BleService};
+use pascoplot_ble::{BleChannelSpec, BleCommand, BleEvent, BleService, MAX_BLE_SAMPLE_RATE_HZ};
 use pascoplot_core::io::{
     export_csv, export_graph_png, export_graph_svg, import_csv, load_project, save_project,
 };
@@ -55,10 +55,27 @@ enum FileDialogResult {
     },
 }
 
+/// Sample rate presets exposed in both the sidebar and hidden-sidebar toolbar.
+const SAMPLE_RATE_PRESETS: [u32; 8] = [5, 10, 20, 50, 100, 200, 250, 500];
+
+/// Safe per-sensor BLE throughput threshold (bytes/sec) before showing a buffer-overflow warning.
+/// Verified on Force Accel: 250 Hz × 3 ch (3.5 KB/s) and 500 Hz × 1 ch (1.0 KB/s) sustain 2+ min;
+/// >3.5 KB/s (e.g. 500 Hz × 2–3 ch = 4.0–7.0 KB/s) exceeds BLE throughput and fills sensor RAM.
+const BLE_SAFE_BYTES_PER_SEC: usize = 3_500;
+
+/// Estimated BLE bandwidth summary across currently connected real PASCO sensors.
+struct BleBandwidthEstimate {
+    max_sensor_bps: usize,
+    active_channels: usize,
+    all_periodic: bool,
+    high_risk: bool,
+}
+
 /// Top-level `pascoplot-rs` desktop application.
 pub struct PascoPlotApp {
     session: Session,
     ble: Option<BleService>,
+    ble_channel_specs: HashMap<String, Vec<BleChannelSpec>>,
     wakeup: Arc<dyn Fn() + Send + Sync>,
     file_tx: mpsc::Sender<FileDialogResult>,
     file_rx: mpsc::Receiver<FileDialogResult>,
@@ -100,7 +117,7 @@ impl PascoPlotApp {
         #[cfg(not(target_os = "linux"))]
         let omarchy_theme: Option<AppTheme> = None;
 
-        let settings = UserSettings::load();
+        let mut settings = UserSettings::load();
         cc.egui_ctx.set_zoom_factor(settings.ui_zoom);
 
         let initial_theme = match settings.theme_pref {
@@ -132,9 +149,19 @@ impl PascoPlotApp {
 
         let mut session = Session::new();
         if let Some(hz) = startup.rate_hz {
-            session.sample_rate_hz = hz.clamp(1, 100);
+            session.sample_rate_hz = hz.clamp(1, MAX_BLE_SAMPLE_RATE_HZ);
         }
         if let Some(path) = startup.file {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && parent.is_dir()
+            {
+                let parent_buf = parent.to_path_buf();
+                if settings.last_directory.as_ref() != Some(&parent_buf) {
+                    settings.last_directory = Some(parent_buf);
+                    settings.save();
+                }
+            }
             let is_proj = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 e.eq_ignore_ascii_case("pascoplot") || e.eq_ignore_ascii_case("json")
             });
@@ -157,6 +184,7 @@ impl PascoPlotApp {
         Self {
             session,
             ble,
+            ble_channel_specs: HashMap::new(),
             wakeup,
             file_tx,
             file_rx,
@@ -271,6 +299,7 @@ impl PascoPlotApp {
                 BleEvent::Connected(c) => {
                     let is_node = c.node_kind != NodeKind::Standard;
                     let name = c.name.clone();
+                    self.ble_channel_specs.insert(c.id.clone(), c.channels);
                     self.session.upsert_connected_sensor(SensorState {
                         id: c.id,
                         address: c.address,
@@ -285,7 +314,6 @@ impl PascoPlotApp {
                         color_index: 0,
                         custom_color: None,
                         battery_level: c.battery_level,
-                        inverted: false,
                         pending_zero: false,
                         zero_offsets: HashMap::new(),
                         custom_formula: None,
@@ -304,6 +332,7 @@ impl PascoPlotApp {
                         Some(format!("Could not connect to {name}: {error}"));
                 }
                 BleEvent::Disconnected { id } => {
+                    self.ble_channel_specs.remove(&id);
                     self.session.mark_sensor_disconnected(&id);
                     if self.session.connected_count() == 0 && self.session.recording {
                         self.stop_recording();
@@ -339,6 +368,13 @@ impl PascoPlotApp {
                         "BLE logging OFF".into()
                     };
                 }
+                BleEvent::RecordingStopped { reason } => {
+                    if self.session.recording {
+                        self.stop_recording();
+                    }
+                    self.session.status_message = "Recording stopped (sensor buffer full)".into();
+                    self.session.error_message = Some(reason);
+                }
                 BleEvent::Error(msg) => {
                     self.session.error_message = Some(msg);
                 }
@@ -350,25 +386,43 @@ impl PascoPlotApp {
         if !self.session.recording || self.session.simulated_count() == 0 {
             return;
         }
-        let interval = std::time::Duration::from_secs_f64(
-            1.0 / f64::from(self.session.sample_rate_hz.clamp(1, 100)),
-        );
+        let rate_hz = self.session.sample_rate_hz.clamp(1, MAX_BLE_SAMPLE_RATE_HZ);
+        let dt = 1.0 / f64::from(rate_hz);
+        let interval = std::time::Duration::from_secs_f64(dt);
         let now = Instant::now();
-        let should_sample = self
-            .sim_last_tick
-            .is_none_or(|last| now.duration_since(last) >= interval);
-        if should_sample {
-            self.sim_last_tick = Some(now);
-            let start = *self.sim_clock_start.get_or_insert(now);
-            let t = self.sim_time_offset + now.duration_since(start).as_secs_f64();
-            let vals = self.session.evaluate_simulation_at(t);
-            if self.session.ingest_sample(t, vals) {
+        let start = *self.sim_clock_start.get_or_insert(now);
+        let elapsed_now = self.sim_time_offset + now.duration_since(start).as_secs_f64();
+
+        // Advance simulation in exact `dt` steps (capped per frame) so high rates (100-500 Hz)
+        // achieve true target sample density even on 60 Hz monitors.
+        let mut next_t = match self.sim_last_tick {
+            None => elapsed_now,
+            Some(last) => {
+                let last_t = self.sim_time_offset + last.duration_since(start).as_secs_f64();
+                last_t + dt
+            }
+        };
+
+        let mut produced = 0usize;
+        while next_t <= elapsed_now + 1e-6 && produced < 32 {
+            let vals = self.session.evaluate_simulation_at(next_t);
+            if self.session.ingest_sample(next_t, vals) {
                 self.send_ble(BleCommand::StopRecording);
                 self.sim_clock_start = None;
                 self.sim_last_tick = None;
+                return;
             }
+            next_t += dt;
+            produced += 1;
         }
-        ctx.request_repaint_after(interval);
+
+        if produced > 0 {
+            let last_emitted = next_t - dt;
+            let dur_from_start = (last_emitted - self.sim_time_offset).max(0.0);
+            self.sim_last_tick = Some(start + std::time::Duration::from_secs_f64(dur_from_start));
+        }
+
+        ctx.request_repaint_after(interval.max(std::time::Duration::from_millis(8)));
     }
 
     fn toggle_recording(&mut self) {
@@ -459,6 +513,59 @@ impl PascoPlotApp {
         map
     }
 
+    /// Estimate active BLE bandwidth across connected real PASCO sensors for the current
+    /// sample rate and active channels so the UI can surface a buffer-overflow warning early.
+    fn estimate_ble_bandwidth(&self) -> Option<BleBandwidthEstimate> {
+        let real_ids: Vec<&str> = self
+            .session
+            .sensors
+            .iter()
+            .filter(|s| s.connected && !s.simulated)
+            .map(|s| s.id.as_str())
+            .collect();
+        if real_ids.is_empty() {
+            return None;
+        }
+
+        let active_map = self.compute_active_ble_measurements();
+        let rate_hz = self.session.sample_rate_hz.clamp(1, MAX_BLE_SAMPLE_RATE_HZ);
+        let mut max_sensor_bps: usize = 0;
+        let mut active_channels: usize = 0;
+        let mut all_periodic = true;
+
+        for id in real_ids {
+            let Some(specs) = self.ble_channel_specs.get(id) else {
+                continue;
+            };
+            let filter = active_map.get(id);
+            let mut sensor_bytes = 0usize;
+            for ch in specs {
+                let is_active = match filter {
+                    Some(req) if !req.is_empty() => {
+                        ch.measurements.iter().any(|m| req.iter().any(|r| r == m))
+                    }
+                    _ => true,
+                };
+                if is_active {
+                    sensor_bytes += ch.sample_bytes;
+                    active_channels += 1;
+                    if !ch.supports_periodic {
+                        all_periodic = false;
+                    }
+                }
+            }
+            max_sensor_bps = max_sensor_bps.max(sensor_bytes * (rate_hz as usize));
+        }
+
+        let high_risk = max_sensor_bps > BLE_SAFE_BYTES_PER_SEC;
+        Some(BleBandwidthEstimate {
+            max_sensor_bps,
+            active_channels,
+            all_periodic,
+            high_risk,
+        })
+    }
+
     fn set_ble_logging(&mut self, enabled: bool) {
         self.settings.ble_logging = enabled;
         self.settings.save();
@@ -496,20 +603,48 @@ impl PascoPlotApp {
         self.send_ble(BleCommand::Scan { filter: None });
     }
 
+    fn new_file_dialog(&self) -> rfd::AsyncFileDialog {
+        let dialog = rfd::AsyncFileDialog::new();
+        if let Some(dir) = &self.settings.last_directory
+            && dir.is_dir()
+        {
+            dialog.set_directory(dir)
+        } else {
+            dialog
+        }
+    }
+
+    fn remember_directory(&mut self, path: &std::path::Path) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.is_dir()
+        {
+            let parent_buf = parent.to_path_buf();
+            if self.settings.last_directory.as_ref() != Some(&parent_buf) {
+                self.settings.last_directory = Some(parent_buf);
+                self.settings.save();
+            }
+        }
+    }
+
     fn drain_file_dialogs(&mut self) {
         while let Ok(res) = self.file_rx.try_recv() {
             match res {
-                FileDialogResult::ExportCsv(path) => match export_csv(&self.session, &path) {
-                    Ok(()) => {
-                        self.session.dirty = false;
-                        self.session.status_message = format!(
-                            "Exported {}",
-                            path.file_name().and_then(|s| s.to_str()).unwrap_or("CSV")
-                        );
+                FileDialogResult::ExportCsv(path) => {
+                    self.remember_directory(&path);
+                    match export_csv(&self.session, &path) {
+                        Ok(()) => {
+                            self.session.dirty = false;
+                            self.session.status_message = format!(
+                                "Exported {}",
+                                path.file_name().and_then(|s| s.to_str()).unwrap_or("CSV")
+                            );
+                        }
+                        Err(e) => self.session.error_message = Some(e),
                     }
-                    Err(e) => self.session.error_message = Some(e),
-                },
+                }
                 FileDialogResult::ImportFile(path) => {
+                    self.remember_directory(&path);
                     let is_proj = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                         e.eq_ignore_ascii_case("pascoplot") || e.eq_ignore_ascii_case("json")
                     });
@@ -531,6 +666,7 @@ impl PascoPlotApp {
                     }
                 }
                 FileDialogResult::SaveProject(path) => {
+                    self.remember_directory(&path);
                     self.session.workspace_layout = self.workspace.to_json();
                     match save_project(&self.session, &path) {
                         Ok(()) => {
@@ -550,6 +686,7 @@ impl PascoPlotApp {
                     as_png,
                     path,
                 } => {
+                    self.remember_directory(&path);
                     let ext = if as_png { "png" } else { "svg" };
                     let style = self.theme.to_export_style(self.settings.plot_font_scale);
                     let out = if as_png {
@@ -578,14 +715,13 @@ impl PascoPlotApp {
         }
         let tx = self.file_tx.clone();
         let wakeup = Arc::clone(&self.wakeup);
+        let dialog = self
+            .new_file_dialog()
+            .set_title("Export CSV")
+            .set_file_name("pascoplot_run.csv")
+            .add_filter("CSV", &["csv"]);
         tokio::spawn(async move {
-            if let Some(handle) = rfd::AsyncFileDialog::new()
-                .set_title("Export CSV")
-                .set_file_name("pascoplot_run.csv")
-                .add_filter("CSV", &["csv"])
-                .save_file()
-                .await
-            {
+            if let Some(handle) = dialog.save_file().await {
                 let _ = tx.send(FileDialogResult::ExportCsv(handle.path().to_path_buf()));
                 wakeup();
             }
@@ -595,13 +731,12 @@ impl PascoPlotApp {
     fn import_file_dialog(&mut self) {
         let tx = self.file_tx.clone();
         let wakeup = Arc::clone(&self.wakeup);
+        let dialog = self
+            .new_file_dialog()
+            .set_title("Open CSV or PascoPlot Session")
+            .add_filter("PascoPlot / CSV", &["pascoplot", "csv", "json"]);
         tokio::spawn(async move {
-            if let Some(handle) = rfd::AsyncFileDialog::new()
-                .set_title("Open CSV or PascoPlot Session")
-                .add_filter("PascoPlot / CSV", &["pascoplot", "csv", "json"])
-                .pick_file()
-                .await
-            {
+            if let Some(handle) = dialog.pick_file().await {
                 let _ = tx.send(FileDialogResult::ImportFile(handle.path().to_path_buf()));
                 wakeup();
             }
@@ -611,14 +746,13 @@ impl PascoPlotApp {
     fn save_project_dialog(&mut self) {
         let tx = self.file_tx.clone();
         let wakeup = Arc::clone(&self.wakeup);
+        let dialog = self
+            .new_file_dialog()
+            .set_title("Save PascoPlot Session")
+            .set_file_name("experiment.pascoplot")
+            .add_filter("PascoPlot Session", &["pascoplot"]);
         tokio::spawn(async move {
-            if let Some(handle) = rfd::AsyncFileDialog::new()
-                .set_title("Save PascoPlot Session")
-                .set_file_name("experiment.pascoplot")
-                .add_filter("PascoPlot Session", &["pascoplot"])
-                .save_file()
-                .await
-            {
+            if let Some(handle) = dialog.save_file().await {
                 let _ = tx.send(FileDialogResult::SaveProject(handle.path().to_path_buf()));
                 wakeup();
             }
@@ -633,14 +767,13 @@ impl PascoPlotApp {
         };
         let tx = self.file_tx.clone();
         let wakeup = Arc::clone(&self.wakeup);
+        let dialog = self
+            .new_file_dialog()
+            .set_title(title)
+            .set_file_name(format!("graph_{graph_id}.{ext}"))
+            .add_filter(ext.to_uppercase(), &[ext]);
         tokio::spawn(async move {
-            if let Some(handle) = rfd::AsyncFileDialog::new()
-                .set_title(title)
-                .set_file_name(format!("graph_{graph_id}.{ext}"))
-                .add_filter(ext.to_uppercase(), &[ext])
-                .save_file()
-                .await
-            {
+            if let Some(handle) = dialog.save_file().await {
                 let _ = tx.send(FileDialogResult::ExportGraphImage {
                     graph_id,
                     as_png,
@@ -1006,24 +1139,70 @@ impl eframe::App for PascoPlotApp {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // Sample rate selector (5 / 10 / 20 / 50 / 100 Hz)
-                        ui.label(RichText::new("Sample rate").size(11.5).color(theme.muted));
-                        ui.add_space(2.0);
+                        // Sample rate selector (5 / 10 / 20 / 50 / 100 / 200 / 250 / 500 Hz)
+                        let ble_bw = self.estimate_ble_bandwidth();
                         ui.horizontal(|ui| {
-                            for hz in [5u32, 10, 20, 50, 100] {
-                                if toggle_button(
-                                    ui,
-                                    &theme,
-                                    &format!("{hz}Hz"),
-                                    self.session.sample_rate_hz == hz,
-                                )
-                                .clicked()
-                                {
-                                    self.session.sample_rate_hz = hz;
-                                }
+                            ui.label(RichText::new("Sample rate").size(11.5).color(theme.muted));
+                            if let Some(bw) = &ble_bw {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let kb = bw.max_sensor_bps as f64 / 1000.0;
+                                        let mode = if bw.all_periodic { "BLE" } else { "Poll" };
+                                        let (lbl, col) = if bw.high_risk {
+                                            (
+                                                format!("! {kb:.1} KB/s ({}ch)", bw.active_channels),
+                                                theme.yellow,
+                                            )
+                                        } else {
+                                            (
+                                                format!(
+                                                    "{mode} {kb:.1} KB/s ({}ch)",
+                                                    bw.active_channels
+                                                ),
+                                                theme.muted,
+                                            )
+                                        };
+                                        ui.label(RichText::new(lbl).size(10.5).color(col));
+                                    },
+                                );
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(2.0);
+                        for row in SAMPLE_RATE_PRESETS.chunks(4) {
+                            ui.columns(4, |cols| {
+                                for (col, &hz) in cols.iter_mut().zip(row.iter()) {
+                                    col.vertical_centered_justified(|ui| {
+                                        if toggle_button(
+                                            ui,
+                                            &theme,
+                                            &format!("{hz}Hz"),
+                                            self.session.sample_rate_hz == hz,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.session.sample_rate_hz = hz;
+                                        }
+                                    });
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                        if let Some(bw) = &ble_bw
+                            && bw.high_risk
+                        {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "High BLE load — sensor buffer may fill; reduce rate or hide unused channels.",
+                                    )
+                                    .size(10.5)
+                                    .color(theme.yellow),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.add_space(6.0);
 
                         // Primary Record / Stop button
                         let rec_label = if self.session.recording {
@@ -1292,16 +1471,6 @@ impl eframe::App for PascoPlotApp {
                                         if s.connected {
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
-                                                if toggle_button(
-                                                    ui,
-                                                    &theme,
-                                                    "± Flip",
-                                                    s.inverted,
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.session.toggle_sensor_inverted(&s.id);
-                                                }
                                                 let zero_active =
                                                     !s.zero_offsets.is_empty() || s.pending_zero;
                                                 if toggle_button(
@@ -1383,6 +1552,26 @@ impl eframe::App for PascoPlotApp {
                         if ui.add(rec_btn).clicked() {
                             self.toggle_recording();
                         }
+
+                        let compact_bw = self.estimate_ble_bandwidth();
+                        let rate_text = if compact_bw.as_ref().is_some_and(|b| b.high_risk) {
+                            RichText::new(format!("! {} Hz", self.session.sample_rate_hz))
+                                .color(theme.yellow)
+                        } else {
+                            RichText::new(format!("{} Hz", self.session.sample_rate_hz))
+                        };
+                        egui::ComboBox::from_id_salt("compact_sample_rate")
+                            .width(74.0)
+                            .selected_text(rate_text)
+                            .show_ui(ui, |ui| {
+                                for hz in SAMPLE_RATE_PRESETS {
+                                    ui.selectable_value(
+                                        &mut self.session.sample_rate_hz,
+                                        hz,
+                                        format!("{hz} Hz"),
+                                    );
+                                }
+                            });
 
                         if self.session.simulated_count() > 0 && ui.button("+5 s").clicked() {
                             self.session.fast_forward_simulation(5.0);

@@ -27,7 +27,7 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     simulate: Vec<String>,
 
-    /// Initial sample rate in Hz (5, 10, 20, 50, 100).
+    /// Initial sample rate in Hz (1..=500; presets: 5, 10, 20, 50, 100, 200, 250, 500).
     #[arg(long)]
     rate: Option<u32>,
 

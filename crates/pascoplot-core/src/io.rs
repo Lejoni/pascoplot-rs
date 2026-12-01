@@ -16,6 +16,12 @@ use crate::session::{
     sensor_has_native_measurement,
 };
 
+/// Current `.pascoplot` JSON project format schema version.
+///
+/// Bump this ONLY on breaking schema changes (additive fields should use `#[serde(default)]`
+/// without bumping), and add a corresponding migration branch in [`load_project`].
+pub const PROJECT_FORMAT_VERSION: u32 = 1;
+
 fn default_true() -> bool {
     true
 }
@@ -23,8 +29,11 @@ fn default_true() -> bool {
 /// Serialized `.pascoplot` project bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectFile {
-    /// Format version (`1`).
+    /// Format schema version ([`PROJECT_FORMAT_VERSION`]).
     pub version: u32,
+    /// `pascoplot` application version that wrote this file (e.g. `"0.2.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
     /// Sensors (BLE metadata, custom colors, zero offsets, custom formulas).
     pub sensors: Vec<SensorState>,
     /// Live calculated columns.
@@ -77,7 +86,8 @@ pub fn save_project(session: &Session, path: &Path) -> Result<(), String> {
         .cloned()
         .collect();
     let bundle = ProjectFile {
-        version: 1,
+        version: PROJECT_FORMAT_VERSION,
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         sensors: saved_sensors,
         calculated_columns: session.calculated_columns.clone(),
         runs: session.runs.clone(),
@@ -99,6 +109,18 @@ pub fn load_project(path: &Path) -> Result<Session, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("failed to read project: {e}"))?;
     let bundle: ProjectFile =
         serde_json::from_str(&raw).map_err(|e| format!("invalid project file: {e}"))?;
+
+    if bundle.version > PROJECT_FORMAT_VERSION {
+        let by = bundle
+            .app_version
+            .as_deref()
+            .map(|v| format!(" (saved by PascoPlot v{v})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "Project format v{} is newer than supported v{}{by} — please update PascoPlot.",
+            bundle.version, PROJECT_FORMAT_VERSION
+        ));
+    }
 
     let mut session = Session::new();
     if !bundle.runs.is_empty() {
@@ -378,7 +400,6 @@ pub fn import_csv(session: &mut Session, path: &Path) -> Result<(), String> {
                     color_index: 0,
                     custom_color: None,
                     battery_level: None,
-                    inverted: false,
                     pending_zero: false,
                     zero_offsets: HashMap::new(),
                     custom_formula: None,
@@ -1107,11 +1128,31 @@ mod tests {
         import_csv(&mut loaded, &csv_path).unwrap();
         assert_eq!(loaded.active_sample_count(), s.active_sample_count());
 
-        // Project JSON round-trip
+        // Project JSON round-trip (verify schema version, app_version, and future-version guard)
         let proj_path = dir.join("session.pascoplot");
         save_project(&s, &proj_path).unwrap();
+        let proj_raw = fs::read_to_string(&proj_path).unwrap();
+        let proj_json: serde_json::Value = serde_json::from_str(&proj_raw).unwrap();
+        assert_eq!(
+            proj_json["version"].as_u64(),
+            Some(u64::from(PROJECT_FORMAT_VERSION))
+        );
+        assert_eq!(
+            proj_json["app_version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         let reopened = load_project(&proj_path).unwrap();
         assert_eq!(reopened.active_sample_count(), s.active_sample_count());
+
+        let mut future_json = proj_json;
+        future_json["version"] = serde_json::json!(PROJECT_FORMAT_VERSION + 1);
+        future_json["app_version"] = serde_json::json!("9.9.9");
+        let future_path = dir.join("future.pascoplot");
+        fs::write(&future_path, serde_json::to_string(&future_json).unwrap()).unwrap();
+        let err = load_project(&future_path)
+            .err()
+            .expect("expected version error");
+        assert!(err.contains("newer than supported") && err.contains("9.9.9"));
 
         // SVG & PNG export with active LinReg calculation + range selection
         s.graphs[0].analysis_mode = AnalysisMode::LinReg;

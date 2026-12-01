@@ -6,7 +6,7 @@
 
 pub mod diag;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use pascoplot_core::{MeasurementSpec, NodeKind};
 use pascorust::{
     BATTERY_LEVEL_UUID, CodeNode, ControlNode, ControlPort, DiscoveredDevice, Icon, LedMatrix,
-    NotificationPacket, PascoDevice, PascoError, PascoScanner, PowerOutChannel, PowerOutMode,
-    ServoCommand, ServoPort, protocol::parse_notification,
+    NotificationPacket, PascoDevice, PascoError, PascoScanner, PeriodicStream, PowerOutChannel,
+    PowerOutMode, RECV_PERIODIC_CHAR_ID, ServoCommand, ServoPort,
+    protocol::{parse_notification, parse_pasco_char_id},
 };
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -27,6 +28,12 @@ use crate::diag::{format_hex, printable_utf8_preview};
 
 /// Interval between idle fire-and-forget keepalive pings (`0x00`) when connected and not recording.
 const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Maximum supported BLE recording rate in Hz (native PASCO periodic push streaming).
+pub const MAX_BLE_SAMPLE_RATE_HZ: u32 = 500;
+
+/// Timeout before an active periodic stream with zero incoming packets is declared stalled.
+const PERIODIC_STALL_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Commands sent from the UI thread to the background BLE actor.
 #[derive(Debug, Clone)]
@@ -55,10 +62,10 @@ pub enum BleCommand {
     },
     /// Start concurrent sampling of all connected real BLE sensors.
     StartRecording {
-        /// Target sample rate in Hz (`1..=100`).
+        /// Target sample rate in Hz (`1..=500`).
         rate_hz: u32,
-        /// Optional per-sensor subset of measurement names to poll (empty/absent = poll all).
-        /// Filtering avoids polling unused channels on multi-channel sensors (e.g. Force Accel).
+        /// Optional per-sensor subset of measurement names to poll/stream (empty/absent = all).
+        /// Filtering avoids enabling unused channels on multi-channel sensors (e.g. Force Accel).
         active_measurements: HashMap<String, Vec<String>>,
     },
     /// Stop active BLE sampling.
@@ -194,6 +201,19 @@ pub struct ScannedSensor {
     pub rssi: Option<i16>,
 }
 
+/// Per-channel BLE capability and payload metadata for bandwidth budgeting.
+#[derive(Debug, Clone)]
+pub struct BleChannelSpec {
+    /// Zero-based PASCO channel ID (`service_id = channel_id + 1`).
+    pub channel_id: u8,
+    /// Raw bytes per sample on this channel (e.g., 2 B Force, 6 B 3-axis Accel/Gyro).
+    pub sample_bytes: usize,
+    /// Public measurement names produced by this channel.
+    pub measurements: Vec<String>,
+    /// Whether this channel exposes native periodic push streaming (`char 4` + `char 5`).
+    pub supports_periodic: bool,
+}
+
 /// Connected sensor metadata pushed to the UI upon connection.
 #[derive(Debug, Clone)]
 pub struct ConnectedSensor {
@@ -211,6 +231,8 @@ pub struct ConnectedSensor {
     pub battery_level: Option<u8>,
     /// Measurements & units exposed by this sensor.
     pub measurements: Vec<MeasurementSpec>,
+    /// Per-channel byte sizes and periodic streaming support.
+    pub channels: Vec<BleChannelSpec>,
 }
 
 /// Events emitted by [`BleService`] to be drained by the UI thread.
@@ -254,6 +276,12 @@ pub enum BleEvent {
         enabled: bool,
         /// Active log file path when enabled.
         path: Option<PathBuf>,
+    },
+    /// Recording was stopped automatically due to a sensor buffer overflow or stream stall.
+    /// All samples recorded prior to the overflow are preserved.
+    RecordingStopped {
+        /// Human-readable explanation shown in the UI error banner.
+        reason: String,
     },
     /// Non-fatal error banner message.
     Error(String),
@@ -402,6 +430,44 @@ struct SampleTarget {
     device: Arc<Mutex<DeviceHandle>>,
 }
 
+/// Active periodic-streaming sensor tracked so `stop_periodic` (`0x07`) is always issued cleanly.
+struct StreamingSensorRef {
+    id: String,
+    name: String,
+    device: Arc<Mutex<DeviceHandle>>,
+}
+
+async fn stop_all_streaming(
+    sampler_tasks: &mut Vec<JoinHandle<()>>,
+    streaming_devices: &mut Vec<StreamingSensorRef>,
+    diag: &BleDiagLogger,
+) {
+    for h in sampler_tasks.drain(..) {
+        h.abort();
+    }
+    for s in streaming_devices.drain(..) {
+        let stop_res = tokio::time::timeout(Duration::from_millis(600), async {
+            let guard = s.device.lock().await;
+            guard.as_device().stop_periodic().await
+        })
+        .await;
+        match stop_res {
+            Ok(Ok(())) => diag.log(
+                "PERIODIC",
+                &format!("Sent stop_periodic (0x07) to {} ({})", s.name, s.id),
+            ),
+            Ok(Err(e)) => diag.log(
+                "PERIODIC",
+                &format!("stop_periodic failed for {} ({}): {e}", s.name, s.id),
+            ),
+            Err(_) => diag.log(
+                "PERIODIC",
+                &format!("stop_periodic timed out for {} ({})", s.name, s.id),
+            ),
+        }
+    }
+}
+
 async fn run_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<BleCommand>,
     evt_tx: mpsc::UnboundedSender<BleEvent>,
@@ -416,7 +482,8 @@ async fn run_actor(
     let (dead_tx, mut dead_rx) = mpsc::unbounded_channel::<DeadSensorNotice>();
     let mut discovered: HashMap<String, DiscoveredDevice> = HashMap::new();
     let mut devices: HashMap<String, ActiveDevice> = HashMap::new();
-    let mut sampler_task: Option<JoinHandle<()>> = None;
+    let mut sampler_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut streaming_devices: Vec<StreamingSensorRef> = Vec::new();
 
     let mut keepalive_tick = tokio::time::interval(IDLE_KEEPALIVE_INTERVAL);
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -646,6 +713,10 @@ async fn run_actor(
                             Some(id) => vec![id],
                             None => devices.keys().cloned().collect(),
                         };
+                        if ids.iter().any(|id| streaming_devices.iter().any(|s| &s.id == id)) {
+                            stop_all_streaming(&mut sampler_tasks, &mut streaming_devices, &diag)
+                                .await;
+                        }
                         for id in ids {
                             if let Some(active) = devices.remove(&id) {
                                 diag.log("CONN", &format!("Disconnecting {} ({id}) on request", active.name));
@@ -660,15 +731,16 @@ async fn run_actor(
                         rate_hz,
                         active_measurements,
                     } => {
-                        if let Some(h) = sampler_task.take() {
-                            h.abort();
-                        }
+                        stop_all_streaming(&mut sampler_tasks, &mut streaming_devices, &diag).await;
                         if devices.is_empty() {
                             diag.log("REC", "StartRecording ignored: no connected BLE devices");
                             continue;
                         }
 
-                        let mut snapshot: Vec<SampleTarget> = Vec::with_capacity(devices.len());
+                        let clamped_rate = rate_hz.clamp(1, MAX_BLE_SAMPLE_RATE_HZ);
+                        let period_us = (1_000_000u32 / clamped_rate).max(2_000);
+                        let mut polling_targets: Vec<SampleTarget> = Vec::new();
+
                         for d in devices.values() {
                             let chosen = active_measurements
                                 .get(&d.id)
@@ -681,43 +753,128 @@ async fn run_actor(
                                 })
                                 .filter(|v| !v.is_empty())
                                 .unwrap_or_else(|| d.measurements.clone());
-                            diag.log(
-                                "REC",
-                                &format!(
-                                    "Recording sensor {} ({}) at target {} Hz; polling {:?} (of {:?})",
-                                    d.name, d.id, rate_hz, chosen, d.measurements
-                                ),
-                            );
-                            snapshot.push(SampleTarget {
-                                id: d.id.clone(),
-                                name: d.name.clone(),
-                                measurements: chosen,
-                                device: Arc::clone(&d.device),
-                            });
+
+                            let refs: Vec<&str> = chosen.iter().map(String::as_str).collect();
+                            let periodic_attempt = {
+                                let guard = d.device.lock().await;
+                                let dev = guard.as_device();
+                                match dev.channel_ids_for_measurements(&refs) {
+                                    Ok(ch_ids)
+                                        if !ch_ids.is_empty()
+                                            && ch_ids
+                                                .iter()
+                                                .all(|&ch| dev.supports_periodic_channel(ch)) =>
+                                    {
+                                        let ch_bytes: usize = dev
+                                            .channel_info()
+                                            .into_iter()
+                                            .filter(|ci| ch_ids.contains(&ci.channel_id))
+                                            .map(|ci| ci.total_data_size)
+                                            .sum();
+                                        match dev.start_periodic(&ch_ids, period_us).await {
+                                            Ok(streams) => Ok((ch_ids, ch_bytes, streams)),
+                                            Err(e) => Err(Some(e)),
+                                        }
+                                    }
+                                    _ => Err(None),
+                                }
+                            };
+
+                            match periodic_attempt {
+                                Ok((ch_ids, ch_bytes, streams)) => {
+                                    let est_bps = ch_bytes * (clamped_rate as usize);
+                                    diag.log(
+                                        "PERIODIC",
+                                        &format!(
+                                            "Started native periodic streaming on {} ({}) at {} Hz (period={} us, ch={:?}, {} B/sample = {:.1} KB/s)",
+                                            d.name,
+                                            d.id,
+                                            clamped_rate,
+                                            period_us,
+                                            ch_ids,
+                                            ch_bytes,
+                                            est_bps as f64 / 1000.0,
+                                        ),
+                                    );
+                                    streaming_devices.push(StreamingSensorRef {
+                                        id: d.id.clone(),
+                                        name: d.name.clone(),
+                                        device: Arc::clone(&d.device),
+                                    });
+                                    let id = d.id.clone();
+                                    let name = d.name.clone();
+                                    let dev_arc = Arc::clone(&d.device);
+                                    let emit_clone = emit.clone();
+                                    let diag_clone = Arc::clone(&diag);
+                                    let dead_tx_clone = dead_tx.clone();
+                                    sampler_tasks.push(tokio::spawn(async move {
+                                        run_periodic_sensor_task(
+                                            id,
+                                            name,
+                                            clamped_rate,
+                                            period_us,
+                                            streams,
+                                            dev_arc,
+                                            emit_clone,
+                                            diag_clone,
+                                            dead_tx_clone,
+                                        )
+                                        .await;
+                                    }));
+                                }
+                                Err(maybe_err) => {
+                                    if let Some(err) = maybe_err {
+                                        diag.log(
+                                            "PERIODIC",
+                                            &format!(
+                                                "Native periodic start failed for {} ({}): {err}; falling back to one-shot polling",
+                                                d.name, d.id
+                                            ),
+                                        );
+                                    } else {
+                                        diag.log(
+                                            "REC",
+                                            &format!(
+                                                "Recording sensor {} ({}) at target {} Hz (one-shot fallback); polling {:?} (of {:?})",
+                                                d.name, d.id, clamped_rate, chosen, d.measurements
+                                            ),
+                                        );
+                                    }
+                                    polling_targets.push(SampleTarget {
+                                        id: d.id.clone(),
+                                        name: d.name.clone(),
+                                        measurements: chosen,
+                                        device: Arc::clone(&d.device),
+                                    });
+                                }
+                            }
                         }
 
-                        let interval =
-                            Duration::from_secs_f64(1.0 / f64::from(rate_hz.clamp(1, 100)));
-                        let emit_clone = emit.clone();
-                        let diag_clone = Arc::clone(&diag);
-                        let dead_tx_clone = dead_tx.clone();
-
-                        sampler_task = Some(tokio::spawn(async move {
-                            run_sampler_loop(
-                                snapshot,
-                                rate_hz,
-                                interval,
-                                emit_clone,
-                                diag_clone,
-                                dead_tx_clone,
-                            )
-                            .await;
-                        }));
+                        if !polling_targets.is_empty() {
+                            let interval = Duration::from_secs_f64(
+                                1.0 / f64::from(clamped_rate.clamp(1, 100)),
+                            );
+                            let emit_clone = emit.clone();
+                            let diag_clone = Arc::clone(&diag);
+                            let dead_tx_clone = dead_tx.clone();
+                            sampler_tasks.push(tokio::spawn(async move {
+                                run_sampler_loop(
+                                    polling_targets,
+                                    clamped_rate,
+                                    interval,
+                                    emit_clone,
+                                    diag_clone,
+                                    dead_tx_clone,
+                                )
+                                .await;
+                            }));
+                        }
                     }
 
                     BleCommand::StopRecording => {
-                        if let Some(h) = sampler_task.take() {
-                            h.abort();
+                        if !sampler_tasks.is_empty() || !streaming_devices.is_empty() {
+                            stop_all_streaming(&mut sampler_tasks, &mut streaming_devices, &diag)
+                                .await;
                             diag.log("REC", "Stopped BLE recording");
                         }
                     }
@@ -759,9 +916,7 @@ async fn run_actor(
                     }
 
                     BleCommand::Shutdown => {
-                        if let Some(h) = sampler_task.take() {
-                            h.abort();
-                        }
+                        stop_all_streaming(&mut sampler_tasks, &mut streaming_devices, &diag).await;
                         diag.log("CONN", "Shutting down BLE actor");
                         for (_, active) in devices.drain() {
                             let mut guard = active.device.lock().await;
@@ -773,6 +928,7 @@ async fn run_actor(
             }
 
             Some(notice) = dead_rx.recv() => {
+                streaming_devices.retain(|s| s.id != notice.id);
                 if let Some(active) = devices.remove(&notice.id) {
                     diag.log(
                         "CONN",
@@ -787,7 +943,7 @@ async fn run_actor(
             }
 
             _ = keepalive_tick.tick() => {
-                if sampler_task.is_some() || devices.is_empty() {
+                if !sampler_tasks.is_empty() || devices.is_empty() {
                     continue;
                 }
                 let mut dropped: Vec<(String, String, String)> = Vec::new();
@@ -853,6 +1009,237 @@ async fn run_actor(
                     }
                     emit(BleEvent::Disconnected { id });
                     emit(BleEvent::Error(format!("{name} disconnected: {reason}")));
+                }
+            }
+        }
+    }
+}
+
+struct AbortOnDrop(Vec<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in self.0.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_periodic_sensor_task(
+    id: String,
+    name: String,
+    rate_hz: u32,
+    period_us: u32,
+    streams: Vec<PeriodicStream>,
+    device: Arc<Mutex<DeviceHandle>>,
+    emit: impl Fn(BleEvent) + Clone + Send + 'static,
+    diag: Arc<BleDiagLogger>,
+    dead_tx: mpsc::UnboundedSender<DeadSensorNotice>,
+) {
+    let expected_channels = streams.len();
+    if expected_channels == 0 {
+        return;
+    }
+
+    let dt = f64::from(period_us) * 1e-6;
+    let (ch_tx, mut ch_rx) = mpsc::channel::<(u8, u64, pascorust::Result<pascorust::Sample>)>(1024);
+
+    let mut forwarders = Vec::with_capacity(expected_channels);
+    for mut stream in streams {
+        let ch_id = stream.channel_id();
+        let tx = ch_tx.clone();
+        forwarders.push(tokio::spawn(async move {
+            let mut idx: u64 = 0;
+            while let Some(item) = stream.next_sample().await {
+                let is_err = item.is_err();
+                let cur_idx = idx;
+                idx = idx.saturating_add(1);
+                if tx.send((ch_id, cur_idx, item)).await.is_err() || is_err {
+                    break;
+                }
+            }
+        }));
+    }
+    drop(ch_tx);
+    let _abort_guard = AbortOnDrop(forwarders);
+
+    // Align synchronized multi-channel samples by integer sample index so all channels from
+    // the same hardware tick land in a single `SampleBatch` row.
+    let mut pending: BTreeMap<u64, (usize, HashMap<String, f64>)> = BTreeMap::new();
+    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(14));
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = keepalive_tick.tick().await;
+
+    let mut window_start = Instant::now();
+    let mut window_samples: u64 = 0;
+    let mut last_rx = Instant::now();
+    let mut stall_check = tokio::time::interval(Duration::from_millis(500));
+    stall_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = stall_check.tick().await;
+
+    let flush_pending = |pending: &mut BTreeMap<u64, (usize, HashMap<String, f64>)>| {
+        while let Some((idx, (_, values))) = pending.pop_first() {
+            if !values.is_empty() {
+                emit(BleEvent::SampleBatch {
+                    elapsed_s: (idx as f64) * dt,
+                    values,
+                });
+            }
+        }
+    };
+
+    loop {
+        tokio::select! {
+            maybe_item = ch_rx.recv() => {
+                let Some((ch_id, sample_idx, res)) = maybe_item else {
+                    flush_pending(&mut pending);
+                    break;
+                };
+                last_rx = Instant::now();
+                match res {
+                    Ok(sample) => {
+                        let entry = pending.entry(sample_idx).or_insert_with(|| (0, HashMap::new()));
+                        entry.0 += 1;
+                        for (k, v) in sample.values {
+                            entry.1.insert(format!("{id}:{k}"), v);
+                        }
+                        if entry.0 >= expected_channels
+                            && let Some((_, values)) = pending.remove(&sample_idx)
+                            && !values.is_empty()
+                        {
+                            window_samples += 1;
+                            emit(BleEvent::SampleBatch {
+                                elapsed_s: (sample_idx as f64) * dt,
+                                values,
+                            });
+                        }
+                        // Safety valve: if one channel ever lags far behind, flush old partial rows
+                        // so pending memory stays bounded.
+                        while pending.len() > 256 {
+                            if let Some((old_idx, (_, values))) = pending.pop_first()
+                                && !values.is_empty()
+                            {
+                                window_samples += 1;
+                                emit(BleEvent::SampleBatch {
+                                    elapsed_s: (old_idx as f64) * dt,
+                                    values,
+                                });
+                            }
+                        }
+
+                        let win_secs = window_start.elapsed().as_secs_f64();
+                        if win_secs >= 1.0 {
+                            if diag.is_enabled() {
+                                let actual_hz = (window_samples as f64) / win_secs;
+                                diag.log(
+                                    "RATE",
+                                    &format!(
+                                        "mode=periodic sensor={name} target={rate_hz}Hz actual={actual_hz:.1}Hz ({window_samples} samples/{win_secs:.2}s, ch={expected_channels}, pending={})",
+                                        pending.len()
+                                    ),
+                                );
+                            }
+                            window_start = Instant::now();
+                            window_samples = 0;
+                        }
+                    }
+                    Err(PascoError::StreamOverflow(detail)) => {
+                        diag.log(
+                            "OVERFLOW",
+                            &format!("{name} ({id}) ch={ch_id} at {rate_hz}Hz: {detail}"),
+                        );
+                        flush_pending(&mut pending);
+                        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                            let guard = device.lock().await;
+                            let _ = guard.as_device().stop_periodic().await;
+                        })
+                        .await;
+                        emit(BleEvent::RecordingStopped {
+                            reason: format!(
+                                "{name}: sensor buffer full at {rate_hz} Hz — recording stopped (data kept). Try lowering the sample rate or closing unused channels."
+                            ),
+                        });
+                        break;
+                    }
+                    Err(err) => {
+                        diag.log(
+                            "PERIODIC",
+                            &format!("{name} ({id}) ch={ch_id} stream error: {err}"),
+                        );
+                        flush_pending(&mut pending);
+                        let still_conn = {
+                            let guard = device.lock().await;
+                            let conn = guard.as_device().is_connected().await;
+                            if conn {
+                                let _ = guard.as_device().stop_periodic().await;
+                            }
+                            conn
+                        };
+                        if !still_conn || matches!(err, PascoError::NotConnected) {
+                            let _ = dead_tx.send(DeadSensorNotice {
+                                id: id.clone(),
+                                reason: format!("lost connection during periodic streaming ({err})"),
+                            });
+                        } else {
+                            emit(BleEvent::RecordingStopped {
+                                reason: format!(
+                                    "{name}: periodic stream interrupted ({err}) — recording stopped (data kept)."
+                                ),
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+
+            _ = keepalive_tick.tick() => {
+                let guard = device.lock().await;
+                if let Err(e) = guard.as_device().keepalive().await {
+                    diag.log(
+                        "KEEPALIVE",
+                        &format!("{name} ({id}) periodic keepalive failed: {e}"),
+                    );
+                }
+            }
+
+            _ = stall_check.tick() => {
+                if last_rx.elapsed() >= PERIODIC_STALL_TIMEOUT {
+                    let still_conn = {
+                        let guard = device.lock().await;
+                        guard.as_device().is_connected().await
+                    };
+                    if !still_conn {
+                        diag.log(
+                            "PERIODIC",
+                            &format!("{name} ({id}): disconnected while streaming"),
+                        );
+                        flush_pending(&mut pending);
+                        let _ = dead_tx.send(DeadSensorNotice {
+                            id: id.clone(),
+                            reason: "BLE link dropped while streaming".into(),
+                        });
+                    } else {
+                        diag.log(
+                            "OVERFLOW",
+                            &format!(
+                                "{name} ({id}): no periodic packets for {:.1}s at {rate_hz}Hz — assuming sensor buffer full/stalled",
+                                last_rx.elapsed().as_secs_f64()
+                            ),
+                        );
+                        flush_pending(&mut pending);
+                        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                            let guard = device.lock().await;
+                            let _ = guard.as_device().stop_periodic().await;
+                        })
+                        .await;
+                        emit(BleEvent::RecordingStopped {
+                            reason: format!(
+                                "{name}: sensor stopped sending data at {rate_hz} Hz (buffer full or rate unsupported) — recording stopped (data kept). Try lowering the sample rate."
+                            ),
+                        });
+                    }
+                    break;
                 }
             }
         }
@@ -1050,7 +1437,7 @@ async fn run_sampler_loop(
 }
 
 async fn finish_connect(
-    dev: PascoDevice,
+    mut dev: PascoDevice,
     devices: &mut HashMap<String, ActiveDevice>,
     diag: Arc<BleDiagLogger>,
     dead_tx: mpsc::UnboundedSender<DeadSensorNotice>,
@@ -1059,6 +1446,45 @@ async fn finish_connect(
     let info = dev.info().clone();
     if diag.is_enabled() {
         log_device_gatt_diagnostics(&dev, &diag).await;
+    }
+
+    // Load per-unit on-chip factory calibration blocks (e.g. Force load cell, 3-axis Accel
+    // sensitivity/offset, and 3-axis Gyro zero-rate bias) cleanly before any reads/streaming.
+    let ch_ids: Vec<u8> = dev
+        .channel_info()
+        .into_iter()
+        .map(|c| c.channel_id)
+        .collect();
+    for ch_id in ch_ids {
+        match tokio::time::timeout(
+            Duration::from_millis(1500),
+            dev.read_factory_calibration(ch_id),
+        )
+        .await
+        {
+            Ok(Ok(count)) if count > 0 => diag.log(
+                "CAL",
+                &format!(
+                    "{} ({}): loaded {count} factory calibration block(s) for channel {ch_id}",
+                    info.name, info.address
+                ),
+            ),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => diag.log(
+                "CAL",
+                &format!(
+                    "{} ({}): factory calibration skipped for channel {ch_id}: {e}",
+                    info.name, info.address
+                ),
+            ),
+            Err(_) => diag.log(
+                "CAL",
+                &format!(
+                    "{} ({}): factory calibration timed out for channel {ch_id}; using defaults",
+                    info.name, info.address
+                ),
+            ),
+        }
     }
 
     let battery_level = dev.battery_level().await.ok().flatten();
@@ -1080,6 +1506,17 @@ async fn finish_connect(
     let measurements: Vec<MeasurementSpec> = meas_infos
         .into_iter()
         .map(|m| MeasurementSpec::new(m.name, prettify_unit(&m.unit)))
+        .collect();
+    let channels: Vec<BleChannelSpec> = dev
+        .channel_info()
+        .into_iter()
+        .filter(|ci| ci.total_data_size > 0 && !ci.measurements.is_empty())
+        .map(|ci| BleChannelSpec {
+            supports_periodic: dev.supports_periodic_channel(ci.channel_id),
+            channel_id: ci.channel_id,
+            sample_bytes: ci.total_data_size,
+            measurements: ci.measurements,
+        })
         .collect();
 
     let id = info.address.clone();
@@ -1121,6 +1558,7 @@ async fn finish_connect(
         node_kind,
         battery_level,
         measurements,
+        channels,
     }
 }
 
@@ -1226,6 +1664,7 @@ fn spawn_notification_watcher(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut logged_packets: u64 = 0;
+        let mut logged_periodic_packets: u64 = 0;
         let mut last_battery: Option<(u8, u16)> = None;
         loop {
             match rx.recv().await {
@@ -1265,7 +1704,30 @@ fn spawn_notification_watcher(
                         continue;
                     }
 
+                    // Log the first 24 periodic data frames (`char 4`, seq 0x00..=0x1F) for
+                    // hardware protocol verification, then suppress routine frames so high-rate
+                    // streaming doesn't flood the log (while always logging >0x1F status frames).
+                    let char_id = parse_pasco_char_id(&notif.characteristic_uuid);
                     let first_byte = notif.data.first().copied();
+                    if char_id == Some(RECV_PERIODIC_CHAR_ID)
+                        && first_byte.is_some_and(|b| b <= 0x1F)
+                    {
+                        if logged_periodic_packets < 24 {
+                            logged_periodic_packets += 1;
+                            diag.log(
+                                "PERIODIC_RX",
+                                &format!(
+                                    "{name} svc={:?} seq=0x{:02X} len={} [{}]",
+                                    notif.service_id,
+                                    first_byte.unwrap_or(0),
+                                    notif.data.len(),
+                                    format_hex(&notif.data)
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+
                     let interesting = match notif.service_id {
                         None => true,
                         Some(0) => true,

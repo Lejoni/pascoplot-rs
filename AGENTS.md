@@ -57,7 +57,10 @@ Install / update release binary on Linux (default `~/.local`, replaces `pascoplo
    - Keep `.with_app_id("pascoplot")` on `ViewportBuilder` matching `StartupWMClass=pascoplot` in `share/pascoplot.desktop`.
 4. **PNG Export Fonts (`resvg`/`usvg`)**:
    - `usvg` defaults `sans-serif` to Arial/Times New Roman (absent on many Linux distros). Always call `configure_export_fonts(&mut opt)` in `io.rs` to map `sans-serif` and `opt.font_family` to an installed system font before parsing SVG for PNG rasterization.
-5. **Project Deserialization IDs**:
+5. **Project Serialization, Versioning & Deserialization IDs**:
+   - `.pascoplot` files store both `version: PROJECT_FORMAT_VERSION` and `app_version` (`CARGO_PKG_VERSION`) in `crates/pascoplot-core/src/io.rs`.
+   - For **additive** fields, use `#[serde(default)]` (with `skip_serializing_if` where appropriate) and do **not** bump `PROJECT_FORMAT_VERSION`.
+   - For **breaking** `.pascoplot` schema changes (removing/renaming required fields, changing field types or semantics), bump `PROJECT_FORMAT_VERSION`, add a migration branch in `load_project` for older versions (or document the clean break pre-1.0), and update/add a round-trip + version-guard test in `io.rs`.
    - After loading a `.pascoplot` file, `Session::recompile_expressions()` must advance `next_graph_id`, `next_run_id`, `next_calc_id`, and `next_color_index` past loaded IDs to prevent collisions when adding new items.
 6. **UI & Interaction Consistency Across Modes and Entry Points**:
    - **Plot mode parity**: Every plot view mode (normal time-domain and FFT) must share the same interaction grammar—drag-on-axis scaling, pointer-centered scroll zoom (`Shift` X-only / `Ctrl` Y-only), drag panning, clipped curves, closest-point hover highlight + top-right readout, and double-click / `0` auto-fit reset—with isolated per-mode bounds (`view_x`/`view_y` vs. `fft_view_x`/`fft_view_y`) so toggling modes never disturbs the other view.

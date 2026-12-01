@@ -86,8 +86,6 @@ pub struct SensorState {
     pub custom_color: Option<String>,
     /// Battery percentage (`0..=100`), if reported by GATT Battery Service.
     pub battery_level: Option<u8>,
-    /// Whether readings (and derived velocity/acceleration) are sign-inverted (`±`).
-    pub inverted: bool,
     /// Armed to capture zero offset on the next recorded sample.
     pub pending_zero: bool,
     /// Captured baseline offsets per measurement name.
@@ -202,6 +200,10 @@ pub struct QuantitySpec {
     pub sensor_ids: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Configuration for one graph card (up to 4 synchronized graphs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphConfig {
@@ -221,6 +223,12 @@ pub struct GraphConfig {
     pub show_fft: bool,
     /// Show instantaneous tangent line & slope readout at cursor hover.
     pub show_tangent: bool,
+    /// Keep the X window anchored to the live edge during recording even when manually scaled.
+    #[serde(default = "default_true")]
+    pub follow_live: bool,
+    /// Sign-invert (`± Flip`) the Y axis for this graph only.
+    #[serde(default)]
+    pub inverted: bool,
     /// Active X range selection `(x_min, x_max)`.
     pub range: Option<(f64, f64)>,
     /// Custom zoomed/panned X bounds (`None` = auto-fit).
@@ -373,6 +381,8 @@ impl Session {
                 smoothing: SmoothingMode::None,
                 show_fft: false,
                 show_tangent: false,
+                follow_live: true,
+                inverted: false,
                 range: None,
                 view_x: None,
                 view_y: None,
@@ -539,7 +549,6 @@ impl Session {
         if let Some(existing) = self.sensors.iter_mut().find(|s| s.id == sensor.id) {
             let prev_color = existing.color_index;
             let prev_custom = existing.custom_color.clone();
-            let prev_inv = existing.inverted;
             let prev_pending = existing.pending_zero;
             let prev_offsets = existing.zero_offsets.clone();
             let prev_name = if existing.name.is_empty() {
@@ -551,7 +560,6 @@ impl Session {
             existing.name = prev_name;
             existing.color_index = prev_color;
             existing.custom_color = prev_custom;
-            existing.inverted = prev_inv;
             existing.pending_zero = prev_pending;
             existing.zero_offsets = prev_offsets;
             existing.connected = true;
@@ -588,7 +596,6 @@ impl Session {
                 color_index: self.next_color_index,
                 custom_color: None,
                 battery_level: None,
-                inverted: false,
                 pending_zero: false,
                 zero_offsets: HashMap::new(),
                 custom_formula: None,
@@ -663,7 +670,6 @@ impl Session {
             color_index: 0,
             custom_color: None,
             battery_level: Some(85),
-            inverted: false,
             pending_zero: false,
             zero_offsets: HashMap::new(),
             custom_formula: None,
@@ -708,7 +714,6 @@ impl Session {
             color_index: 0,
             custom_color: None,
             battery_level: Some(100),
-            inverted: false,
             pending_zero: false,
             zero_offsets: HashMap::new(),
             custom_formula: Some(compiled.source().to_string()),
@@ -787,13 +792,6 @@ impl Session {
         if let Some(sensor) = self.sensors.iter_mut().find(|s| s.id == sensor_id) {
             sensor.zero_offsets.clear();
             sensor.pending_zero = false;
-        }
-    }
-
-    /// Toggle sign inversion (`±`) on a sensor.
-    pub fn toggle_sensor_inverted(&mut self, sensor_id: &str) {
-        if let Some(sensor) = self.sensors.iter_mut().find(|s| s.id == sensor_id) {
-            sensor.inverted = !sensor.inverted;
         }
     }
 
@@ -898,6 +896,19 @@ impl Session {
         self.active_run_mut().samples.push(Sample { t, values });
         self.dirty = true;
 
+        // Keep any manually scaled time-domain graphs smoothly rolling with live time when
+        // `follow_live` is enabled.
+        for g in &mut self.graphs {
+            if g.follow_live
+                && !g.show_fft
+                && g.x_quantity == "time"
+                && let Some((x0, x1)) = g.view_x
+            {
+                let span = (x1 - x0).max(1e-6);
+                g.view_x = Some(if t > span { (t - span, t) } else { (0.0, span) });
+            }
+        }
+
         if let Some(limit) = self.trigger.auto_stop_secs
             && limit > 0.0
             && t >= limit
@@ -981,6 +992,8 @@ impl Session {
             smoothing: SmoothingMode::None,
             show_fft: false,
             show_tangent: false,
+            follow_live: true,
+            inverted: false,
             range: None,
             view_x: None,
             view_y: None,
@@ -998,8 +1011,41 @@ impl Session {
         self.graphs.retain(|g| g.id != graph_id);
     }
 
+    /// Toggle per-graph Y-axis sign inversion (`± Flip`), mirroring any custom Y zoom bounds
+    /// so the curve stays centered in view.
+    pub fn toggle_graph_inverted(&mut self, graph_id: usize) {
+        if let Some(g) = self.graphs.iter_mut().find(|g| g.id == graph_id) {
+            g.inverted = !g.inverted;
+            if let Some((y0, y1)) = g.view_y {
+                g.view_y = Some((-y1, -y0));
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Enable or disable rolling live-time following on a graph (and on other time-domain
+    /// graphs when `lock_x_axes` is enabled). Re-enabling immediately snaps any manual `view_x`
+    /// window to the latest sample time while preserving the user's chosen time span.
+    pub fn set_graph_follow_live(&mut self, graph_id: usize, follow: bool) {
+        let lock_x = self.lock_x_axes;
+        let t_latest = self.active_run().samples.last().map(|s| s.t);
+        for g in &mut self.graphs {
+            if g.show_fft || g.x_quantity != "time" {
+                continue;
+            }
+            if g.id == graph_id || lock_x {
+                g.follow_live = follow;
+                if follow && let (Some((x0, x1)), Some(t)) = (g.view_x, t_latest) {
+                    let span = (x1 - x0).max(1e-6);
+                    g.view_x = Some(if t > span { (t - span, t) } else { (0.0, span) });
+                }
+            }
+        }
+    }
+
     /// Update a graph's view bounds (time-domain or FFT depending on `show_fft`),
-    /// respecting `lock_x_axes` / `lock_y_axes`.
+    /// respecting `lock_x_axes` / `lock_y_axes` and anchoring X to the live edge when
+    /// `recording && follow_live`.
     pub fn set_graph_view(
         &mut self,
         graph_id: usize,
@@ -1013,6 +1059,12 @@ impl Session {
             .is_some_and(|g| g.show_fft);
         let lock_x = self.lock_x_axes;
         let lock_y = self.lock_y_axes;
+        let recording = self.recording;
+        let t_latest = if recording {
+            self.active_run().samples.last().map(|s| s.t)
+        } else {
+            None
+        };
         for g in &mut self.graphs {
             if is_fft {
                 if let Some(vx) = new_x
@@ -1029,7 +1081,16 @@ impl Session {
                 if let Some(vx) = new_x
                     && (g.id == graph_id || lock_x)
                 {
-                    g.view_x = Some(vx);
+                    if recording
+                        && g.follow_live
+                        && g.x_quantity == "time"
+                        && let Some(t) = t_latest
+                    {
+                        let span = (vx.1 - vx.0).max(1e-6);
+                        g.view_x = Some(if t > span { (t - span, t) } else { (0.0, span) });
+                    } else {
+                        g.view_x = Some(vx);
+                    }
                 }
                 if let Some(vy) = new_y
                     && (g.id == graph_id || lock_y)
@@ -1047,6 +1108,7 @@ impl Session {
             g.view_y = None;
             g.fft_view_x = None;
             g.fft_view_y = None;
+            g.follow_live = true;
         }
     }
 
@@ -1070,6 +1132,7 @@ impl Session {
             } else {
                 if g.id == graph_id || lock_x {
                     g.view_x = None;
+                    g.follow_live = true;
                 }
                 if g.id == graph_id || lock_y {
                     g.view_y = None;
@@ -1274,7 +1337,6 @@ impl Session {
                 color_index: self.sensors.len(),
                 custom_color: None,
                 battery_level: None,
-                inverted: false,
                 pending_zero: false,
                 zero_offsets: HashMap::new(),
                 custom_formula: None,
@@ -1302,6 +1364,7 @@ impl Session {
                 continue;
             }
             let is_active = run.id == self.active_run_id;
+            let y_sign = if g.inverted { -1.0 } else { 1.0 };
 
             // Check if Y is a calculated column.
             if let Some(calc) = self
@@ -1313,6 +1376,7 @@ impl Session {
                 let x_map = self.compute_x_map_for_calc(run, &g.x_quantity, g.smoothing);
                 let mut pts = Vec::new();
                 for (idx, &y) in &y_map {
+                    let y = y * y_sign;
                     if let Some(&x) = x_map.get(idx)
                         && x.is_finite()
                         && y.is_finite()
@@ -1396,6 +1460,7 @@ impl Session {
 
                 let mut pts = Vec::new();
                 for (idx, &y) in &y_map {
+                    let y = y * y_sign;
                     if let Some(&x) = x_map.get(idx)
                         && x.is_finite()
                         && y.is_finite()
@@ -1495,7 +1560,7 @@ impl Session {
     }
 
     /// Compute a single sensor's quantity across all samples of a run (handling zero offset,
-    /// sign inversion, optional smoothing, and exact 3-point Lagrange differentiation).
+    /// optional smoothing, and exact 3-point Lagrange differentiation).
     pub(crate) fn compute_sensor_quantity_map(
         &self,
         run: &Run,
@@ -1503,8 +1568,6 @@ impl Session {
         quantity_key: &str,
         smoothing: SmoothingMode,
     ) -> (BTreeMap<usize, f64>, bool) {
-        let sign = if sensor.inverted { -1.0 } else { 1.0 };
-
         if sensor_has_native_measurement(sensor, quantity_key) {
             let zero = sensor
                 .zero_offsets
@@ -1516,7 +1579,7 @@ impl Session {
             let mut indices = Vec::new();
             for (idx, sample) in run.samples.iter().enumerate() {
                 if let Some(&v) = sample.values.get(&key) {
-                    raw.push((sample.t, (v - zero) * sign));
+                    raw.push((sample.t, v - zero));
                     indices.push(idx);
                 }
             }
@@ -1536,7 +1599,7 @@ impl Session {
             let mut indices = Vec::new();
             for (idx, sample) in run.samples.iter().enumerate() {
                 if let Some(&v) = sample.values.get(&key) {
-                    raw.push((sample.t, (v - zero) * sign));
+                    raw.push((sample.t, v - zero));
                     indices.push(idx);
                 }
             }
@@ -1885,7 +1948,6 @@ mod tests {
             color_index: 0,
             custom_color: None,
             battery_level: Some(85),
-            inverted: false,
             pending_zero: false,
             zero_offsets: HashMap::new(),
             custom_formula: None,
@@ -1939,5 +2001,56 @@ mod tests {
             format_quantity_label("AngularVelocityz", &normalize_unit("degps")),
             "Angular Velocity Z (°/s)"
         );
+    }
+
+    #[test]
+    fn follow_live_rolls_manual_time_window_and_per_graph_flip_is_isolated() {
+        let mut s = Session::new();
+        s.add_simulated_sensor(SimSensorKind::Force);
+        let g2 = s.add_graph().unwrap();
+        assert!(s.graphs[0].follow_live);
+        assert!(s.graphs[1].follow_live);
+        assert!(!s.graphs[0].inverted);
+        assert!(!s.graphs[1].inverted);
+
+        // Start recording and ingest samples up to t = 10.0 s.
+        s.begin_recording().unwrap();
+        let sid = s.sensors[0].id.clone();
+        let make_vals = |f: f64, a: f64| {
+            let mut m = HashMap::new();
+            m.insert(format!("{sid}:Force"), f);
+            m.insert(format!("{sid}:Accelerationx"), a);
+            m
+        };
+        s.ingest_sample(0.0, make_vals(10.0, 2.0));
+        s.ingest_sample(10.0, make_vals(12.0, 3.0));
+
+        // Manually rescale X to a 4 s window while recording & follow_live is ON:
+        // must immediately anchor the 4 s window to live edge [6.0, 10.0].
+        s.set_graph_view(1, Some((1.0, 5.0)), Some((-5.0, 20.0)));
+        assert_eq!(s.graphs[0].view_x, Some((6.0, 10.0)));
+
+        // Next live sample at t = 12.5 s rolls the 4 s window to [8.5, 12.5].
+        s.ingest_sample(12.5, make_vals(14.0, 4.0));
+        assert_eq!(s.graphs[0].view_x, Some((8.5, 12.5)));
+
+        // Pausing follow_live keeps the window frozen when new samples arrive.
+        s.set_graph_follow_live(1, false);
+        s.ingest_sample(15.0, make_vals(16.0, 5.0));
+        assert_eq!(s.graphs[0].view_x, Some((8.5, 12.5)));
+
+        // Re-enabling follow_live snaps immediately back to live [11.0, 15.0].
+        s.set_graph_follow_live(1, true);
+        assert_eq!(s.graphs[0].view_x, Some((11.0, 15.0)));
+
+        // Flip ONLY graph 1: graph 1 Y values & view_y invert, graph 2 stays untouched!
+        let g1_before = s.series_for_graph(1)[0].points[0].y;
+        let g2_before = s.series_for_graph(g2)[0].points[0].y;
+        s.toggle_graph_inverted(1);
+        assert!(s.graphs[0].inverted);
+        assert!(!s.graphs[1].inverted);
+        assert_eq!(s.graphs[0].view_y, Some((-20.0, 5.0)));
+        assert!((s.series_for_graph(1)[0].points[0].y + g1_before).abs() < 1e-9);
+        assert!((s.series_for_graph(g2)[0].points[0].y - g2_before).abs() < 1e-9);
     }
 }

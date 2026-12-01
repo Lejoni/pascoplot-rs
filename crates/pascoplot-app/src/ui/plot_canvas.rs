@@ -68,6 +68,8 @@ pub struct PlotInteraction {
     pub set_range: Option<Option<(f64, f64)>>,
     /// Updated synchronized hover sample index.
     pub set_hover: Option<Option<usize>>,
+    /// User panned horizontally into history — pause live time-following.
+    pub pause_follow: bool,
 }
 
 /// Render one interactive scientific plot inside `ui` and return any state mutations.
@@ -584,6 +586,9 @@ pub fn show_plot_canvas(
                 let sy = drag_state.start_y;
                 let dx = -f64::from(dx_px / area.width()) * (sx.1 - sx.0);
                 let dy = f64::from(dy_px / area.height()) * (sy.1 - sy.0);
+                if dx_px.abs() > 2.0 {
+                    out.pause_follow = true;
+                }
                 out.set_view = Some((Some((sx.0 + dx, sx.1 + dx)), Some((sy.0 + dy, sy.1 + dy))));
             }
             DragKind::RangeSelect | DragKind::ResizeRangeLeft | DragKind::ResizeRangeRight => {

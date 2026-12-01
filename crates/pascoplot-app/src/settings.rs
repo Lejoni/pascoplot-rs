@@ -44,6 +44,9 @@ pub struct UserSettings {
     /// Whether BLE diagnostic file logging is enabled (off by default).
     #[serde(default)]
     pub ble_logging: bool,
+    /// Last directory used in Save / Open / Export file dialogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_directory: Option<PathBuf>,
 }
 
 impl Default for UserSettings {
@@ -54,6 +57,7 @@ impl Default for UserSettings {
             theme_pref: ThemePreference::Auto,
             show_sidebar: true,
             ble_logging: false,
+            last_directory: None,
         }
     }
 }
@@ -160,5 +164,12 @@ mod tests {
         assert!((parsed.plot_font_scale - MAX_PLOT_FONT_SCALE).abs() < 1e-6);
         assert_eq!(parsed.theme_pref, ThemePreference::Light);
         assert!(!parsed.ble_logging);
+        assert_eq!(parsed.last_directory, None);
+
+        let with_dir = r#"{"last_directory": "/tmp/labs"}"#;
+        let parsed2 = serde_json::from_str::<UserSettings>(with_dir)
+            .unwrap()
+            .sanitized();
+        assert_eq!(parsed2.last_directory, Some(PathBuf::from("/tmp/labs")));
     }
 }

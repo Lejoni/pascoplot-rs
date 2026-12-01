@@ -693,6 +693,24 @@ fn render_graph_pane(
             g.smoothing = sm;
         }
 
+        if toggle_button(ui, theme, "± Flip", cfg_snapshot.inverted)
+            .on_hover_text("Invert the Y-axis sign for this graph only")
+            .clicked()
+        {
+            session.toggle_graph_inverted(gid);
+        }
+
+        if !cfg_snapshot.show_fft
+            && cfg_snapshot.x_quantity == "time"
+            && toggle_button(ui, theme, "Follow", cfg_snapshot.follow_live)
+                .on_hover_text(
+                    "Keep time window scrolling with live recording even when manually rescaled",
+                )
+                .clicked()
+        {
+            session.set_graph_follow_live(gid, !cfg_snapshot.follow_live);
+        }
+
         if toggle_button(ui, theme, "FFT", cfg_snapshot.show_fft).clicked()
             && let Some(g) = session.graphs.iter_mut().find(|g| g.id == gid)
         {
@@ -813,6 +831,9 @@ fn render_graph_pane(
         fs,
     );
 
+    if inter.pause_follow && session.recording && !cfg_snapshot.show_fft {
+        session.set_graph_follow_live(gid, false);
+    }
     if let Some((nx, ny)) = inter.set_view {
         session.set_graph_view(gid, nx, ny);
     }
