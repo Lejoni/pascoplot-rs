@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest an enhancement, new analysis tool, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case / Problem
+      description: Describe the lab experiment, classroom workflow, or problem this would help with.
+      placeholder: "When running a pendulum / collision / titration lab, it would help to..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Behavior
+      description: How would you like this feature to work?
+      placeholder: "Describe the ideal UX, shortcut, export format, or calculation..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Additional Context
+      description: Any screenshots, sketches, or comparisons to SPARKvue / Capstone / Vernier Graphical Analysis.

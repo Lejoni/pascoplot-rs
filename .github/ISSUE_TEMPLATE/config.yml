@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: pascorust (Rust BLE library)
+    url: https://github.com/Lejoni/pascorust/issues
+    about: Issues or questions about using the standalone pascorust crate in your own Rust project.

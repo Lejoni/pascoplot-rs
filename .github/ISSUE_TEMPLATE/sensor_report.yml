@@ -1,0 +1,93 @@
+name: Sensor Compatibility Report
+description: Report how a physical PASCO wireless sensor works (or fails) with PascoPlot
+title: "[Sensor]: "
+labels: ["sensor-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping test PASCO hardware! Because I don't own every PASCO sensor,
+        reports like this (especially with a **BLE diagnostic log**) are the fastest way to
+        confirm compatibility or fix decoding/streaming issues.
+
+  - type: input
+    id: sensor_model
+    attributes:
+      label: PASCO Sensor Model & Product Code
+      description: Full sensor name and PS-xxxx code if printed on the sensor.
+      placeholder: "e.g., Wireless Smart Cart (PS-3231) or Wireless Temperature (PS-3201)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Overall Compatibility
+      options:
+        - Works fully (connects, accurate values, smooth streaming)
+        - Works partially (connects, but some measurements, rates, or features have issues)
+        - Fails to connect or stream
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (Wayland)
+        - Linux (X11)
+        - Windows
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: PascoPlot Version
+      description: Release tag or git commit hash.
+      placeholder: "e.g., v0.4.1"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: What Worked?
+      description: Check everything you tested that behaved as expected.
+      options:
+        - label: Discovered in BLE scan (name & serial ID shown)
+        - label: Connected reliably
+        - label: Measurements & units look physically accurate
+        - label: High-rate periodic streaming works smoothly (please note rates tested below)
+        - label: Battery percentage displayed
+        - label: Zero / tare works (if applicable)
+        - label: Outputs / controls work (for //code.Node or //control.Node)
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Test Details & Observations
+      description: |
+        What sample rates and channels did you test? Did values match SPARKvue or a known
+        reference (e.g., 9.8 m/s², room temperature, zero force)? Note any errors, wrong
+        units, scaling offsets, or missing measurements.
+      placeholder: "Tested at 50 Hz and 250 Hz for ~60 seconds. Values matched SPARKvue..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: BLE Diagnostic Log & Saved Session (Highly Recommended!)
+      description: |
+        To capture a BLE log in PascoPlot:
+        1. Turn on **BLE Log** in the left sidebar **before** connecting the sensor.
+        2. Connect the sensor, record a few seconds of data, then stop.
+        3. Click **Open Logs Folder** and drag-and-drop the `ble-*.log` file below.
+
+        > **Tip:** If you also attach a saved `.pascoplot` file, rename it to `.pascoplot.json`
+        > first so GitHub accepts the attachment.
+      placeholder: "Drag and drop ble-YYYYMMDD-HHMMSS.log (and optional .pascoplot.json) here..."

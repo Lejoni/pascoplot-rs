@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a crash, incorrect behavior, UI issue, or BLE problem in PascoPlot
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What Happened?
+      description: A clear and concise description of the bug.
+      placeholder: "Describe what went wrong and what you expected to happen instead..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: How can this issue be reproduced?
+      placeholder: |
+        1. Connect sensor / add simulated sensor...
+        2. Set sample rate to...
+        3. Click Record...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (Wayland)
+        - Linux (X11)
+        - Windows
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: PascoPlot Version
+      placeholder: "e.g., v0.4.1"
+    validations:
+      required: true
+
+  - type: input
+    id: sensors
+    attributes:
+      label: Sensor(s) Used
+      description: Physical PASCO sensor model(s) or Simulated sensor(s), if relevant.
+      placeholder: "e.g., Force Accel 237-867, or Simulated Motion Sensor"
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Logs, Screenshots, or Saved Files
+      description: |
+        For BLE or streaming issues, please enable **BLE Log** in the sidebar, reproduce the
+        issue, and drag-and-drop the `ble-*.log` file here.
+
+        > **Tip:** To attach a `.pascoplot` session file, rename it to `.pascoplot.json` so
+        > GitHub accepts the upload.
+      placeholder: "Drag and drop screenshots, ble-*.log, or .pascoplot.json files here..."

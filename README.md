@@ -96,6 +96,15 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+## Hardware Compatibility & Feedback
+
+PascoPlot supports the full PASCO wireless BLE sensor catalog via `pascorust`, but I do not have physical access to every PASCO sensor model to test them all myself.
+
+If you try PascoPlot with a sensor — whether it **works great**, **partially works**, or **runs into issues** — your feedback is very welcome! Please use the issue forms on GitHub:
+
+- **[Submit a Sensor Compatibility Report](https://github.com/Lejoni/pascoplot-rs/issues/new?template=sensor_report.yml)** — share which sensor you tested, sample rates, and (if possible) a log captured with the built-in **BLE Log** toggle.
+- **[Report a Bug](https://github.com/Lejoni/pascoplot-rs/issues/new?template=bug_report.yml)** or **[Request a Feature](https://github.com/Lejoni/pascoplot-rs/issues/new?template=feature_request.yml)** via the [Issues page](https://github.com/Lejoni/pascoplot-rs/issues/new/choose).
+
 ## Workspace Structure
 
 - `crates/pascoplot-core` — Headless engine (math, kinematics, smoothing, regressions, FFT, simulator, multi-run session, CSV/JSON/SVG/PNG I/O)
