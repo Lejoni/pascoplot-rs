@@ -157,6 +157,40 @@ impl AppTheme {
         self.series_palette[color_index % self.series_palette.len()]
     }
 
+    /// Semantic amber/yellow caution color for status warnings (e.g. near BLE bandwidth limit).
+    ///
+    /// Preserves `self.yellow` when it genuinely has a yellow/amber hue (matching normal Omarchy
+    /// palettes like Catppuccin, Nord, or Gruvbox), and falls back to a contrast-appropriate amber
+    /// when a stylized theme remaps `yellow` to another hue (e.g. `matte-black` crimson or
+    /// `hackerman` cyan).
+    #[must_use]
+    pub fn warning_color(&self) -> Color32 {
+        let (h, s, _) = rgb_to_hsl(self.yellow);
+        if s >= 0.25 && (25.0..=72.0).contains(&h) {
+            self.yellow
+        } else if self.is_light {
+            Color32::from_rgb(0xB4, 0x69, 0x0E)
+        } else {
+            Color32::from_rgb(0xE8, 0xB8, 0x38)
+        }
+    }
+
+    /// Semantic red danger/error color for high-risk warnings and error banners.
+    ///
+    /// Preserves `self.red` when it genuinely has a red hue, and falls back to a contrast-appropriate
+    /// red when a stylized theme remaps `red` to another hue (e.g. green or blue).
+    #[must_use]
+    pub fn danger_color(&self) -> Color32 {
+        let (h, s, _) = rgb_to_hsl(self.red);
+        if s >= 0.25 && !(20.0..=335.0).contains(&h) {
+            self.red
+        } else if self.is_light {
+            Color32::from_rgb(0xC9, 0x2A, 0x2A)
+        } else {
+            Color32::from_rgb(0xF0, 0x60, 0x60)
+        }
+    }
+
     /// Curated color swatches for the Sensor Options picker.
     #[must_use]
     pub fn swatches(&self) -> Vec<Color32> {
@@ -304,5 +338,71 @@ pub fn contrast_fg(bg: Color32) -> Color32 {
         Color32::BLACK
     } else {
         Color32::WHITE
+    }
+}
+
+/// Convert an opaque sRGB [`Color32`] to `(hue_deg [0, 360), sat [0, 1], light [0, 1])`.
+fn rgb_to_hsl(c: Color32) -> (f32, f32, f32) {
+    let r = f32::from(c.r()) / 255.0;
+    let g = f32::from(c.g()) / 255.0;
+    let b = f32::from(c.b()) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let mut h = if (max - r).abs() <= 1e-6 {
+        ((g - b) / d) % 6.0
+    } else if (max - g).abs() <= 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    if h < 0.0 {
+        h += 360.0;
+    }
+    (h, s, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppTheme, Color32, parse_hex_color};
+
+    #[test]
+    fn semantic_warning_and_danger_preserve_normal_themes_and_fix_stylized_palettes() {
+        let dark = AppTheme::built_in_dark();
+        assert_eq!(dark.warning_color(), dark.yellow);
+        assert_eq!(dark.danger_color(), dark.red);
+
+        let light = AppTheme::built_in_light();
+        assert_eq!(light.warning_color(), light.yellow);
+        assert_eq!(light.danger_color(), light.red);
+
+        // Omarchy matte-black remaps yellow to crimson (#b91c1c) while red is coral (#D35F5F).
+        let mut matte_black = AppTheme::built_in_dark();
+        matte_black.red = parse_hex_color("#D35F5F").unwrap();
+        matte_black.yellow = parse_hex_color("#b91c1c").unwrap();
+        assert_eq!(matte_black.danger_color(), matte_black.red);
+        assert_eq!(
+            matte_black.warning_color(),
+            Color32::from_rgb(0xE8, 0xB8, 0x38)
+        );
+
+        // Omarchy hackerman remaps both red (green) and yellow (cyan).
+        let mut hackerman = AppTheme::built_in_dark();
+        hackerman.red = parse_hex_color("#50f872").unwrap();
+        hackerman.yellow = parse_hex_color("#50f7d4").unwrap();
+        assert_eq!(
+            hackerman.danger_color(),
+            Color32::from_rgb(0xF0, 0x60, 0x60)
+        );
+        assert_eq!(
+            hackerman.warning_color(),
+            Color32::from_rgb(0xE8, 0xB8, 0x38)
+        );
     }
 }

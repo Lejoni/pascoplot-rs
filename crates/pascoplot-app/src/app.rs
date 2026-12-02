@@ -105,7 +105,7 @@ impl BleBandwidthEstimate {
         match self.risk {
             BleBandwidthRisk::Normal => None,
             BleBandwidthRisk::Caution => {
-                Some("Near BLE limit — long runs may drop packets on some adapters.")
+                Some("Near BLE limit — long runs may fill buffer or drop packets on some adapters.")
             }
             BleBandwidthRisk::High => {
                 Some("High BLE load — sensor buffer may fill; reduce rate or hide unused channels.")
@@ -1187,10 +1187,11 @@ impl eframe::App for PascoPlotApp {
 
                         // Inline error banner (wrapped strictly inside sidebar width)
                         if let Some(err) = self.session.error_message.clone() {
+                            let danger = theme.danger_color();
                             ui.add_space(6.0);
                             egui::Frame::NONE
-                                .fill(theme.red.linear_multiply(0.18))
-                                .stroke(egui::Stroke::new(1.0_f32, theme.red))
+                                .fill(danger.linear_multiply(0.18))
+                                .stroke(egui::Stroke::new(1.0_f32, danger))
                                 .corner_radius(egui::CornerRadius::same(4))
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
@@ -1200,7 +1201,7 @@ impl eframe::App for PascoPlotApp {
                                             RichText::new("Error")
                                                 .strong()
                                                 .size(12.0)
-                                                .color(theme.red),
+                                                .color(danger),
                                         );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1246,11 +1247,11 @@ impl eframe::App for PascoPlotApp {
                                         let (lbl, col) = match bw.risk {
                                             BleBandwidthRisk::High => (
                                                 format!("! {kb:.1} KB/s ({}ch)", bw.active_channels),
-                                                theme.red,
+                                                theme.danger_color(),
                                             ),
                                             BleBandwidthRisk::Caution => (
                                                 format!("! {kb:.1} KB/s ({}ch)", bw.active_channels),
-                                                theme.yellow,
+                                                theme.warning_color(),
                                             ),
                                             BleBandwidthRisk::Normal => (
                                                 format!(
@@ -1289,9 +1290,9 @@ impl eframe::App for PascoPlotApp {
                             && let Some(warning) = bw.warning_text()
                         {
                             let warn_col = match bw.risk {
-                                BleBandwidthRisk::High => theme.red,
+                                BleBandwidthRisk::High => theme.danger_color(),
                                 BleBandwidthRisk::Caution | BleBandwidthRisk::Normal => {
-                                    theme.yellow
+                                    theme.warning_color()
                                 }
                             };
                             ui.add(
@@ -1508,7 +1509,7 @@ impl eframe::App for PascoPlotApp {
 
                                                     if let Some(batt) = s.battery_level {
                                                         let bcol = if batt <= 20 {
-                                                            theme.red
+                                                            theme.danger_color()
                                                         } else {
                                                             theme.green
                                                         };
@@ -1676,11 +1677,11 @@ impl eframe::App for PascoPlotApp {
                         let rate_text = match compact_bw.as_ref().map(|b| b.risk) {
                             Some(BleBandwidthRisk::High) => {
                                 RichText::new(format!("! {} Hz", self.session.sample_rate_hz))
-                                    .color(theme.red)
+                                    .color(theme.danger_color())
                             }
                             Some(BleBandwidthRisk::Caution) => {
                                 RichText::new(format!("! {} Hz", self.session.sample_rate_hz))
-                                    .color(theme.yellow)
+                                    .color(theme.warning_color())
                             }
                             Some(BleBandwidthRisk::Normal) | None => {
                                 RichText::new(format!("{} Hz", self.session.sample_rate_hz))
@@ -1905,10 +1906,11 @@ impl eframe::App for PascoPlotApp {
                 if !self.settings.show_sidebar
                     && let Some(err) = self.session.error_message.clone()
                 {
+                    let danger = theme.danger_color();
                     ui.add_space(6.0);
                     egui::Frame::NONE
-                        .fill(theme.red.linear_multiply(0.18))
-                        .stroke(egui::Stroke::new(1.0_f32, theme.red))
+                        .fill(danger.linear_multiply(0.18))
+                        .stroke(egui::Stroke::new(1.0_f32, danger))
                         .corner_radius(egui::CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {

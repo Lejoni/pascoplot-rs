@@ -288,7 +288,7 @@ pub fn show_dialogs(
                         );
                     }
                     Err(e) => {
-                        ui.label(RichText::new(e).color(theme.red).size(12.0));
+                        ui.label(RichText::new(e).color(theme.danger_color()).size(12.0));
                     }
                 }
 
@@ -374,7 +374,7 @@ pub fn show_dialogs(
                         );
                     }
                     Err(e) => {
-                        ui.label(RichText::new(e).color(theme.red).size(12.0));
+                        ui.label(RichText::new(e).color(theme.danger_color()).size(12.0));
                     }
                 }
 
