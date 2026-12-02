@@ -881,7 +881,7 @@ impl PascoPlotApp {
                 self.session.interaction_mode = InteractionMode::Range;
             } else if i.key_pressed(Key::Num0) && no_mods {
                 self.session.reset_all_views();
-            } else if i.key_pressed(Key::F) && no_mods {
+            } else if i.key_pressed(Key::F) && no_mods && self.session.simulated_count() > 0 {
                 self.session.fast_forward_simulation(5.0);
             } else if i.key_pressed(Key::C) && no_mods {
                 self.session.clear_active_run();
@@ -1275,40 +1275,64 @@ impl eframe::App for PascoPlotApp {
                         }
                         ui.add_space(6.0);
 
-                        // Simulation burst, Clear, Trigger
-                        ui.columns(3, |cols| {
-                            if cols[0]
-                                .add(
-                                    egui::Button::new("+5 s (F)")
-                                        .min_size(egui::vec2(cols[0].available_width(), 28.0)),
-                                )
-                                .clicked()
-                            {
-                                self.session.fast_forward_simulation(5.0);
-                            }
-                            if cols[1]
-                                .add(
-                                    egui::Button::new("Clear (C)")
-                                        .min_size(egui::vec2(cols[1].available_width(), 28.0)),
-                                )
-                                .clicked()
-                            {
-                                self.session.clear_active_run();
-                            }
-                            if cols[2]
-                                .add(
-                                    egui::Button::new(if self.session.trigger.is_any_enabled() {
-                                        "Trigger *"
-                                    } else {
-                                        "Trigger"
-                                    })
-                                    .min_size(egui::vec2(cols[2].available_width(), 28.0)),
-                                )
-                                .clicked()
-                            {
-                                self.open_trigger_dialog();
-                            }
-                        });
+                        // Simulation burst (only when a simulated sensor is connected), Clear, Trigger
+                        let trigger_label = if self.session.trigger.is_any_enabled() {
+                            "Trigger *"
+                        } else {
+                            "Trigger"
+                        };
+                        if self.session.simulated_count() > 0 {
+                            ui.columns(3, |cols| {
+                                if cols[0]
+                                    .add(
+                                        egui::Button::new("+5 s (F)")
+                                            .min_size(egui::vec2(cols[0].available_width(), 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.session.fast_forward_simulation(5.0);
+                                }
+                                if cols[1]
+                                    .add(
+                                        egui::Button::new("Clear (C)")
+                                            .min_size(egui::vec2(cols[1].available_width(), 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.session.clear_active_run();
+                                }
+                                if cols[2]
+                                    .add(
+                                        egui::Button::new(trigger_label)
+                                            .min_size(egui::vec2(cols[2].available_width(), 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_trigger_dialog();
+                                }
+                            });
+                        } else {
+                            ui.columns(2, |cols| {
+                                if cols[0]
+                                    .add(
+                                        egui::Button::new("Clear (C)")
+                                            .min_size(egui::vec2(cols[0].available_width(), 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.session.clear_active_run();
+                                }
+                                if cols[1]
+                                    .add(
+                                        egui::Button::new(trigger_label)
+                                            .min_size(egui::vec2(cols[1].available_width(), 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_trigger_dialog();
+                                }
+                            });
+                        }
                         ui.add_space(4.0);
 
                         // Open, Save project, Export CSV

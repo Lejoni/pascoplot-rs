@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::{AppTheme, blend};
 use crate::ui::data_table::show_data_table;
-use crate::ui::plot_canvas::{PlotDragState, show_plot_canvas};
+use crate::ui::plot_canvas::{PlotDragState, empty_graph_hint, show_plot_canvas};
 use crate::ui::widgets::{badge_pill, color_chip, toggle_button};
 
 /// One leaf pane inside the dynamic tiling workspace.
@@ -814,6 +814,11 @@ fn render_graph_pane(
 
     let x_label = format_qty_label(session, &cfg_snapshot.x_quantity);
     let y_unit = session.quantity_unit(&cfg_snapshot.y_quantity).to_string();
+    let empty_hint = empty_graph_hint(
+        session.connected_count(),
+        session.simulated_count(),
+        session.has_data(),
+    );
 
     let inter = show_plot_canvas(
         ui,
@@ -824,6 +829,7 @@ fn render_graph_pane(
         &ffts,
         &x_label,
         &y_unit,
+        empty_hint,
         session.interaction_mode,
         session.hover_index,
         drag_states,

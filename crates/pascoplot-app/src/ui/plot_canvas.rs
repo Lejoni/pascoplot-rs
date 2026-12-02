@@ -72,6 +72,26 @@ pub struct PlotInteraction {
     pub pause_follow: bool,
 }
 
+/// Pick a context-aware empty-graph hint based on connected sensor types and existing data.
+#[must_use]
+pub fn empty_graph_hint(
+    connected_count: usize,
+    simulated_count: usize,
+    has_data: bool,
+) -> &'static str {
+    if connected_count == 0 {
+        if has_data {
+            "No visible data for this graph"
+        } else {
+            "Connect a sensor or add a simulated sensor to plot data"
+        }
+    } else if simulated_count > 0 {
+        "Press Record (Space) or +5 s (F) to plot live data"
+    } else {
+        "Press Record (Space) to plot live data"
+    }
+}
+
 /// Render one interactive scientific plot inside `ui` and return any state mutations.
 #[allow(clippy::too_many_arguments)]
 pub fn show_plot_canvas(
@@ -83,6 +103,7 @@ pub fn show_plot_canvas(
     ffts: &[GraphFftEntry],
     x_label: &str,
     y_unit: &str,
+    empty_hint: &str,
     interaction_mode: InteractionMode,
     hover_index: Option<usize>,
     drag_states: &mut HashMap<usize, PlotDragState>,
@@ -154,7 +175,7 @@ pub fn show_plot_canvas(
         painter.text(
             area.center(),
             Align2::CENTER_CENTER,
-            "Press Record (Space) or +5 s (F) to plot live data",
+            empty_hint,
             FontId::proportional(empty_font),
             theme.muted,
         );
@@ -1127,5 +1148,34 @@ fn draw_dashed_line(
         let b = start + dir * (d + dash).min(len);
         painter.line_segment([a, b], stroke);
         d += dash + gap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::empty_graph_hint;
+
+    #[test]
+    fn empty_graph_hint_matches_connected_sensor_types() {
+        assert_eq!(
+            empty_graph_hint(0, 0, false),
+            "Connect a sensor or add a simulated sensor to plot data"
+        );
+        assert_eq!(
+            empty_graph_hint(0, 0, true),
+            "No visible data for this graph"
+        );
+        assert_eq!(
+            empty_graph_hint(1, 0, false),
+            "Press Record (Space) to plot live data"
+        );
+        assert_eq!(
+            empty_graph_hint(1, 1, false),
+            "Press Record (Space) or +5 s (F) to plot live data"
+        );
+        assert_eq!(
+            empty_graph_hint(2, 1, true),
+            "Press Record (Space) or +5 s (F) to plot live data"
+        );
     }
 }
