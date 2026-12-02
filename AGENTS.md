@@ -8,13 +8,14 @@ Pure-Rust, cross-platform PASCO wireless BLE sensor plotter targeting **Modern L
   - `mathexpr.rs`: TI-84 expression parser (implicit multiplication, Unicode `π`, `√`, `²`, `³`, multi-var calculated columns).
   - `kinematics.rs`: Exact 3-point Lagrange 1st/2nd derivatives for non-uniform timestamps, Moving Average / Savitzky–Golay smoothing, instantaneous tangent slope.
   - `analysis.rs`: `Stats`, `LinReg`, `QuadReg`, `ExpReg`, `PowerReg`, `SineReg`, `InverseReg`, `InverseSquareReg`, `Integral`, Hann-windowed `rustfft` spectrum.
-  - `simulator.rs` & `session.rs`: 5 simulated PASCO sensors, TI-84 custom functions, multi-run recording/comparison, live calculated columns, start triggers & auto-stop, 1–4 synchronized graphs.
-  - `io.rs`: Atomic CSV import/export (backwards-compatible with C++ `pascoplot`), `.pascoplot` JSON project save/load (including opaque `workspace_layout: Option<serde_json::Value>`), SVG & `resvg` PNG export, and SVG-to-RGBA/PNG icon rasterization.
-- `crates/pascoplot-ble` — Background `tokio` actor wrapping the sibling [`../pascorust`](../pascorust) crate for BLE scanning, concurrent multi-sensor polling (5–100 Hz), GATT battery reads, and `//code.Node` / `//control.Node` commands.
+  - `simulator.rs` & `session.rs`: 5 simulated PASCO sensors, TI-84 custom functions, multi-run recording/comparison, live calculated columns, start/stop time & value triggers (with Zero & per-graph `± Flip` parity), live `Follow` mode, 1–4 synchronized graphs.
+  - `io.rs`: Atomic CSV import/export (backwards-compatible with C++ `pascoplot`), versioned `.pascoplot` JSON project save/load (including opaque `workspace_layout: Option<serde_json::Value>`), SVG & `resvg` PNG export, and SVG-to-RGBA/PNG icon rasterization.
+- `crates/pascoplot-ble` — Background `tokio` actor wrapping [`pascorust`](https://crates.io/crates/pascorust) (from `crates.io`; use temporary `[patch.crates-io]` locally when developing unreleased `pascorust` changes) for BLE scanning, native periodic push streaming (5–500 Hz) with one-shot fallback, automatic on-chip factory calibration loading, transient connect-drop auto-retry, GATT/0x85 battery reads, and `//code.Node` / `//control.Node` commands.
 - `crates/pascoplot-app` — ArtCraft-pattern `eframe` 0.31 + `egui` 0.31 (`wgpu`) + `egui_tiles` 0.12 desktop UI:
   - `theme/mod.rs` & `theme/omarchy.rs`: `AppTheme` tokens, `Auto`/`Dark`/`Light` mode, and strictly-gated Omarchy live theme + Hyprland corner rounding.
   - `ui/workspace.rs`: `egui_tiles` dynamic tiling/tabbed workspace (`Stack`, `Columns`, `Grid`, `Tabs` presets, drag-and-drop splits/tabs, per-pane `Max`/`Restore`/`Esc`, JSON layout persistence).
   - `ui/plot_canvas.rs`: Custom GPU-accelerated `PlotCanvas` on `egui::Painter` (pan, range selection with draggable resize handles, drag-on-axis scaling, pointer-centered zoom, synchronized crosshairs, fitted curves, shaded integrals, tangent slope, FFT view).
+  - `ui/manual.rs`: Embedded `MANUAL.md` parser and searchable User Manual reader in an independent secondary OS window (`F1`).
   - `ui/data_table.rs`, `ui/node_drawer.rs`, `ui/dialogs.rs`, `ui/widgets.rs`, `app.rs`, `main.rs`.
 - `share/` & `scripts/`: Desktop metadata (`pascoplot.desktop`, `pascoplot.svg`, `pascoplot-mime.xml`, `macos/Info.plist`) and per-OS build/install scripts (`install-linux.sh`, `install-macos.sh`, `install-windows.ps1`).
 
