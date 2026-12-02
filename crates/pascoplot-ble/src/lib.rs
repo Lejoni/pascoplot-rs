@@ -277,9 +277,11 @@ pub enum BleEvent {
         /// Active log file path when enabled.
         path: Option<PathBuf>,
     },
-    /// Recording was stopped automatically due to a sensor buffer overflow or stream stall.
-    /// All samples recorded prior to the overflow are preserved.
+    /// Recording was stopped automatically due to a sensor buffer overflow, dropped packet, or stream stall.
+    /// All samples recorded prior to the interruption are preserved.
     RecordingStopped {
+        /// Short summary shown in the footer status line.
+        status: String,
         /// Human-readable explanation shown in the UI error banner.
         reason: String,
     },
@@ -1271,11 +1273,9 @@ async fn run_periodic_sensor_task(
                             let _ = guard.as_device().stop_periodic().await;
                         })
                         .await;
-                        emit(BleEvent::RecordingStopped {
-                            reason: format!(
-                                "{name}: sensor buffer full at {rate_hz} Hz — recording stopped (data kept). Try lowering the sample rate or closing unused channels."
-                            ),
-                        });
+                        let (status, reason) =
+                            format_stream_overflow_stop(&name, rate_hz, &detail);
+                        emit(BleEvent::RecordingStopped { status, reason });
                         break;
                     }
                     Err(err) => {
@@ -1299,6 +1299,7 @@ async fn run_periodic_sensor_task(
                             });
                         } else {
                             emit(BleEvent::RecordingStopped {
+                                status: "Recording stopped (BLE stream interrupted)".into(),
                                 reason: format!(
                                     "{name}: periodic stream interrupted ({err}) — recording stopped (data kept)."
                                 ),
@@ -1350,6 +1351,7 @@ async fn run_periodic_sensor_task(
                         })
                         .await;
                         emit(BleEvent::RecordingStopped {
+                            status: "Recording stopped (sensor stream stalled)".into(),
                             reason: format!(
                                 "{name}: sensor stopped sending data at {rate_hz} Hz (buffer full or rate unsupported) — recording stopped (data kept). Try lowering the sample rate."
                             ),
@@ -1978,6 +1980,46 @@ async fn execute_control_node_action(
     }
 }
 
+fn format_stream_overflow_stop(name: &str, rate_hz: u32, detail: &str) -> (String, String) {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("buffer full") || lower.contains("0x83 0x03") {
+        (
+            "Recording stopped (sensor buffer full)".into(),
+            format!(
+                "{name}: sensor buffer full at {rate_hz} Hz — recording stopped (data kept). Try lowering the sample rate or closing unused channels."
+            ),
+        )
+    } else if lower.contains("dropped periodic packets") {
+        (
+            "Recording stopped (BLE packet dropped)".into(),
+            format!(
+                "{name}: BLE packet dropped at {rate_hz} Hz — recording stopped (data kept). Try lowering the sample rate or closing unused channels."
+            ),
+        )
+    } else if lower.contains("lagged") {
+        (
+            "Recording stopped (BLE stream lagged)".into(),
+            format!(
+                "{name}: BLE notification stream lagged at {rate_hz} Hz — recording stopped (data kept). Try lowering the sample rate or closing unused channels."
+            ),
+        )
+    } else if lower.contains("stalled") {
+        (
+            "Recording stopped (BLE stream stalled)".into(),
+            format!(
+                "{name}: BLE stream stalled at {rate_hz} Hz — recording stopped (data kept). Try lowering the sample rate or closing unused channels."
+            ),
+        )
+    } else {
+        (
+            "Recording stopped (sensor stream error)".into(),
+            format!(
+                "{name}: sensor stream error at {rate_hz} Hz ({detail}) — recording stopped (data kept). Try lowering the sample rate or closing unused channels."
+            ),
+        )
+    }
+}
+
 fn prettify_unit(raw: &str) -> String {
     match raw {
         "DegC" => "°C".into(),
@@ -1993,5 +2035,46 @@ fn prettify_unit(raw: &str) -> String {
         "percent" => "%".into(),
         "Unitless" => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_stream_overflow_stop;
+
+    #[test]
+    fn stream_overflow_messages_distinguish_actual_failure_modes() {
+        let (status, reason) = format_stream_overflow_stop(
+            "Force Accel 237-867",
+            500,
+            "dropped periodic packets on channel 2 (expected seq 0x07, got 0x08)",
+        );
+        assert_eq!(status, "Recording stopped (BLE packet dropped)");
+        assert!(reason.contains("BLE packet dropped at 500 Hz"));
+        assert!(!reason.contains("buffer full"));
+
+        let (status, reason) = format_stream_overflow_stop(
+            "Force Accel 237-867",
+            500,
+            "sensor memory/buffer full (0x83 0x03)",
+        );
+        assert_eq!(status, "Recording stopped (sensor buffer full)");
+        assert!(reason.contains("sensor buffer full at 500 Hz"));
+
+        let (status, reason) = format_stream_overflow_stop(
+            "Force Accel 237-867",
+            500,
+            "BLE notification buffer lagged on channel 2 (4 packets skipped)",
+        );
+        assert_eq!(status, "Recording stopped (BLE stream lagged)");
+        assert!(reason.contains("lagged at 500 Hz"));
+
+        let (status, reason) = format_stream_overflow_stop(
+            "Force Accel 237-867",
+            500,
+            "channel 2 periodic window stalled (24 empty pings)",
+        );
+        assert_eq!(status, "Recording stopped (BLE stream stalled)");
+        assert!(reason.contains("stalled at 500 Hz"));
     }
 }

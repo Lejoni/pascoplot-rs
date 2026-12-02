@@ -95,7 +95,7 @@ Use the **Sample rate** presets (`5Hz`, `10Hz`, `20Hz`, `50Hz`, `100Hz`, `200Hz`
 
 Next to **Sample rate**, PascoPlot shows the estimated Bluetooth data rate (for example `BLE 1.0 KB/s (1ch)`). Only channels actually displayed on at least one graph are streamed from the sensor.
 
-> **Tip:** If you see a yellow **High BLE load** warning, lower the sample rate or remove unused graphs/channels from that sensor. For example, a Force/Accelerometer sensor streams smoothly at `500Hz` with 1 channel (Force only) or `250Hz` with all 3 channels simultaneously, while `500Hz` across all 3 channels exceeds Bluetooth bandwidth and will fill the sensor's internal buffer.
+> **Tip:** PascoPlot shows a two-tier Bluetooth load warning when rates get high: a yellow **Near BLE limit** caution (`2.5–3.5 KB/s`, such as `500Hz` on a 3-axis accelerometer/gyroscope channel) where short bursts work well but long runs may drop packets on some adapters, and a red **High BLE load** warning (`> 3.5 KB/s`, such as `500Hz` across multiple channels) where the sensor's internal buffer may fill. Lower the sample rate or remove unused graphs/channels from that sensor if you hit dropped packets or buffer limits.
 
 ### Triggers & Auto-Stop
 

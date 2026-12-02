@@ -61,17 +61,57 @@ enum FileDialogResult {
 /// Sample rate presets exposed in both the sidebar and hidden-sidebar toolbar.
 const SAMPLE_RATE_PRESETS: [u32; 8] = [5, 10, 20, 50, 100, 200, 250, 500];
 
-/// Safe per-sensor BLE throughput threshold (bytes/sec) before showing a buffer-overflow warning.
-/// Verified on Force Accel: 250 Hz × 3 ch (3.5 KB/s) and 500 Hz × 1 ch (1.0 KB/s) sustain 2+ min;
-/// >3.5 KB/s (e.g. 500 Hz × 2–3 ch = 4.0–7.0 KB/s) exceeds BLE throughput and fills sensor RAM.
-const BLE_SAFE_BYTES_PER_SEC: usize = 3_500;
+/// Per-sensor BLE throughput caution threshold (bytes/sec).
+/// Above 2.5 KB/s (e.g. 500 Hz × 6 B = 3.0 KB/s or 250 Hz × 14 B = 3.5 KB/s), slower 30 ms BLE
+/// adapters run near their sustained link ceiling and long runs may eventually drop a packet.
+const BLE_CAUTION_BYTES_PER_SEC: usize = 2_500;
+
+/// Per-sensor BLE throughput high-risk threshold (bytes/sec).
+/// Above 3.5 KB/s (e.g. 500 Hz × 2–3 ch = 4.0–7.0 KB/s), throughput exceeds BLE link capacity
+/// and rapidly fills the sensor's internal RAM buffer.
+const BLE_HIGH_RISK_BYTES_PER_SEC: usize = 3_500;
+
+/// Two-tier BLE throughput warning level for connected real PASCO sensors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BleBandwidthRisk {
+    /// Comfortable headroom on all standard BLE adapters (`<= 2.5 KB/s`).
+    Normal,
+    /// Near sustained BLE link ceiling on 30 ms adapters (`2.5–3.5 KB/s`).
+    Caution,
+    /// Exceeds typical BLE throughput (`> 3.5 KB/s`); sensor buffer likely to fill.
+    High,
+}
+
+const fn classify_ble_bandwidth(max_sensor_bps: usize) -> BleBandwidthRisk {
+    if max_sensor_bps > BLE_HIGH_RISK_BYTES_PER_SEC {
+        BleBandwidthRisk::High
+    } else if max_sensor_bps > BLE_CAUTION_BYTES_PER_SEC {
+        BleBandwidthRisk::Caution
+    } else {
+        BleBandwidthRisk::Normal
+    }
+}
 
 /// Estimated BLE bandwidth summary across currently connected real PASCO sensors.
 struct BleBandwidthEstimate {
     max_sensor_bps: usize,
     active_channels: usize,
     all_periodic: bool,
-    high_risk: bool,
+    risk: BleBandwidthRisk,
+}
+
+impl BleBandwidthEstimate {
+    const fn warning_text(&self) -> Option<&'static str> {
+        match self.risk {
+            BleBandwidthRisk::Normal => None,
+            BleBandwidthRisk::Caution => {
+                Some("Near BLE limit — long runs may drop packets on some adapters.")
+            }
+            BleBandwidthRisk::High => {
+                Some("High BLE load — sensor buffer may fill; reduce rate or hide unused channels.")
+            }
+        }
+    }
 }
 
 /// Top-level `pascoplot-rs` desktop application.
@@ -375,11 +415,11 @@ impl PascoPlotApp {
                         "BLE logging OFF".into()
                     };
                 }
-                BleEvent::RecordingStopped { reason } => {
+                BleEvent::RecordingStopped { status, reason } => {
                     if self.session.recording {
                         self.stop_recording();
                     }
-                    self.session.status_message = "Recording stopped (sensor buffer full)".into();
+                    self.session.status_message = status;
                     self.session.error_message = Some(reason);
                 }
                 BleEvent::Error(msg) => {
@@ -575,12 +615,12 @@ impl PascoPlotApp {
             max_sensor_bps = max_sensor_bps.max(sensor_bytes * (rate_hz as usize));
         }
 
-        let high_risk = max_sensor_bps > BLE_SAFE_BYTES_PER_SEC;
+        let risk = classify_ble_bandwidth(max_sensor_bps);
         Some(BleBandwidthEstimate {
             max_sensor_bps,
             active_channels,
             all_periodic,
-            high_risk,
+            risk,
         })
     }
 
@@ -1203,19 +1243,22 @@ impl eframe::App for PascoPlotApp {
                                     |ui| {
                                         let kb = bw.max_sensor_bps as f64 / 1000.0;
                                         let mode = if bw.all_periodic { "BLE" } else { "Poll" };
-                                        let (lbl, col) = if bw.high_risk {
-                                            (
+                                        let (lbl, col) = match bw.risk {
+                                            BleBandwidthRisk::High => (
+                                                format!("! {kb:.1} KB/s ({}ch)", bw.active_channels),
+                                                theme.red,
+                                            ),
+                                            BleBandwidthRisk::Caution => (
                                                 format!("! {kb:.1} KB/s ({}ch)", bw.active_channels),
                                                 theme.yellow,
-                                            )
-                                        } else {
-                                            (
+                                            ),
+                                            BleBandwidthRisk::Normal => (
                                                 format!(
                                                     "{mode} {kb:.1} KB/s ({}ch)",
                                                     bw.active_channels
                                                 ),
                                                 theme.muted,
-                                            )
+                                            ),
                                         };
                                         ui.label(RichText::new(lbl).size(10.5).color(col));
                                     },
@@ -1243,15 +1286,17 @@ impl eframe::App for PascoPlotApp {
                             ui.add_space(2.0);
                         }
                         if let Some(bw) = &ble_bw
-                            && bw.high_risk
+                            && let Some(warning) = bw.warning_text()
                         {
+                            let warn_col = match bw.risk {
+                                BleBandwidthRisk::High => theme.red,
+                                BleBandwidthRisk::Caution | BleBandwidthRisk::Normal => {
+                                    theme.yellow
+                                }
+                            };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(
-                                        "High BLE load — sensor buffer may fill; reduce rate or hide unused channels.",
-                                    )
-                                    .size(10.5)
-                                    .color(theme.yellow),
+                                    RichText::new(warning).size(10.5).color(warn_col),
                                 )
                                 .wrap(),
                             );
@@ -1628,13 +1673,20 @@ impl eframe::App for PascoPlotApp {
                         }
 
                         let compact_bw = self.estimate_ble_bandwidth();
-                        let rate_text = if compact_bw.as_ref().is_some_and(|b| b.high_risk) {
-                            RichText::new(format!("! {} Hz", self.session.sample_rate_hz))
-                                .color(theme.yellow)
-                        } else {
-                            RichText::new(format!("{} Hz", self.session.sample_rate_hz))
+                        let rate_text = match compact_bw.as_ref().map(|b| b.risk) {
+                            Some(BleBandwidthRisk::High) => {
+                                RichText::new(format!("! {} Hz", self.session.sample_rate_hz))
+                                    .color(theme.red)
+                            }
+                            Some(BleBandwidthRisk::Caution) => {
+                                RichText::new(format!("! {} Hz", self.session.sample_rate_hz))
+                                    .color(theme.yellow)
+                            }
+                            Some(BleBandwidthRisk::Normal) | None => {
+                                RichText::new(format!("{} Hz", self.session.sample_rate_hz))
+                            }
                         };
-                        egui::ComboBox::from_id_salt("compact_sample_rate")
+                        let rate_resp = egui::ComboBox::from_id_salt("compact_sample_rate")
                             .width(74.0)
                             .selected_text(rate_text)
                             .show_ui(ui, |ui| {
@@ -1646,6 +1698,11 @@ impl eframe::App for PascoPlotApp {
                                     );
                                 }
                             });
+                        if let Some(warning) =
+                            compact_bw.as_ref().and_then(BleBandwidthEstimate::warning_text)
+                        {
+                            rate_resp.response.on_hover_text(warning);
+                        }
 
                         if self.session.simulated_count() > 0 && ui.button("+5 s").clicked() {
                             self.session.fast_forward_simulation(5.0);
@@ -2141,4 +2198,22 @@ fn open_folder_in_file_manager(dir: &std::path::Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BleBandwidthRisk, classify_ble_bandwidth};
+
+    #[test]
+    fn ble_bandwidth_two_tier_thresholds() {
+        // 500 Hz Force-only (1.0 KB/s) and 250 Hz 3-axis gyro/accel (1.5 KB/s)
+        assert_eq!(classify_ble_bandwidth(1_000), BleBandwidthRisk::Normal);
+        assert_eq!(classify_ble_bandwidth(2_500), BleBandwidthRisk::Normal);
+        // 500 Hz 3-axis gyro/accel (3.0 KB/s) and 250 Hz all 3 channels (3.5 KB/s)
+        assert_eq!(classify_ble_bandwidth(3_000), BleBandwidthRisk::Caution);
+        assert_eq!(classify_ble_bandwidth(3_500), BleBandwidthRisk::Caution);
+        // 500 Hz multi-channel (4.0–7.0 KB/s)
+        assert_eq!(classify_ble_bandwidth(3_501), BleBandwidthRisk::High);
+        assert_eq!(classify_ble_bandwidth(7_000), BleBandwidthRisk::High);
+    }
 }
