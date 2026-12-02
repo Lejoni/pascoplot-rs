@@ -17,7 +17,7 @@ use pascoplot_core::{
 };
 
 use crate::settings::{MAX_PLOT_FONT_SCALE, MIN_PLOT_FONT_SCALE, UserSettings};
-use crate::theme::{AppTheme, ThemePreference, contrast_fg};
+use crate::theme::{AppTheme, ThemePreference, blend, contrast_fg};
 use crate::ui::dialogs::{DialogState, show_dialogs};
 use crate::ui::manual::{ManualState, show_manual_window};
 use crate::ui::node_drawer::{NodeDrawerState, show_node_drawer};
@@ -1289,18 +1289,47 @@ impl eframe::App for PascoPlotApp {
                         if let Some(bw) = &ble_bw
                             && let Some(warning) = bw.warning_text()
                         {
-                            let warn_col = match bw.risk {
-                                BleBandwidthRisk::High => theme.danger_color(),
+                            let (prefix, warn_col) = match bw.risk {
+                                BleBandwidthRisk::High => ("High BLE load: ", theme.danger_color()),
                                 BleBandwidthRisk::Caution | BleBandwidthRisk::Normal => {
-                                    theme.warning_color()
+                                    ("Near BLE limit: ", theme.warning_color())
                                 }
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(warning).size(10.5).color(warn_col),
-                                )
-                                .wrap(),
-                            );
+                            let body = warning
+                                .strip_prefix("High BLE load — ")
+                                .or_else(|| warning.strip_prefix("Near BLE limit — "))
+                                .unwrap_or(warning);
+                            let box_fill =
+                                blend(theme.card, warn_col, if theme.is_light { 0.10 } else { 0.15 });
+                            ui.add_space(2.0);
+                            egui::Frame::NONE
+                                .fill(box_fill)
+                                .stroke(egui::Stroke::new(1.0_f32, warn_col))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(
+                                        prefix,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::proportional(11.0),
+                                            color: warn_col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        body,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: egui::FontId::proportional(10.5),
+                                            color: theme.foreground,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    ui.add(egui::Label::new(job).wrap());
+                                });
                         }
                         ui.add_space(6.0);
 

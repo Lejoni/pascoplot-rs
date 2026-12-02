@@ -160,35 +160,49 @@ impl AppTheme {
     /// Semantic amber/yellow caution color for status warnings (e.g. near BLE bandwidth limit).
     ///
     /// Preserves `self.yellow` when it genuinely has a yellow/amber hue (matching normal Omarchy
-    /// palettes like Catppuccin, Nord, or Gruvbox), and falls back to a contrast-appropriate amber
-    /// when a stylized theme remaps `yellow` to another hue (e.g. `matte-black` crimson or
-    /// `hackerman` cyan).
+    /// palettes like Catppuccin, Nord, or Gruvbox), falls back to a semantic amber when a stylized
+    /// theme remaps `yellow` to another hue (e.g. `matte-black` crimson or `hackerman` cyan), and
+    /// guarantees WCAG AA (`>= 4.5:1`) readability against `self.sidebar` on both light and dark
+    /// themes.
     #[must_use]
     pub fn warning_color(&self) -> Color32 {
         let (h, s, _) = rgb_to_hsl(self.yellow);
-        if s >= 0.25 && (25.0..=72.0).contains(&h) {
+        let base = if s >= 0.25 && (25.0..=72.0).contains(&h) {
             self.yellow
         } else if self.is_light {
-            Color32::from_rgb(0xB4, 0x69, 0x0E)
+            Color32::from_rgb(0x92, 0x55, 0x00)
         } else {
             Color32::from_rgb(0xE8, 0xB8, 0x38)
-        }
+        };
+        let target = if self.is_light {
+            Color32::from_rgb(0x3D, 0x22, 0x00)
+        } else {
+            Color32::from_rgb(0xFF, 0xE6, 0x99)
+        };
+        ensure_readable_contrast(base, self.sidebar, target, 4.7)
     }
 
     /// Semantic red danger/error color for high-risk warnings and error banners.
     ///
-    /// Preserves `self.red` when it genuinely has a red hue, and falls back to a contrast-appropriate
-    /// red when a stylized theme remaps `red` to another hue (e.g. green or blue).
+    /// Preserves `self.red` when it genuinely has a red hue, falls back to a semantic red when a
+    /// stylized theme remaps `red` to another hue (e.g. green or blue), and guarantees WCAG AA
+    /// (`>= 4.5:1`) readability against `self.sidebar`.
     #[must_use]
     pub fn danger_color(&self) -> Color32 {
         let (h, s, _) = rgb_to_hsl(self.red);
-        if s >= 0.25 && !(20.0..=335.0).contains(&h) {
+        let base = if s >= 0.25 && !(20.0..=335.0).contains(&h) {
             self.red
         } else if self.is_light {
-            Color32::from_rgb(0xC9, 0x2A, 0x2A)
+            Color32::from_rgb(0xB9, 0x1C, 0x1C)
         } else {
             Color32::from_rgb(0xF0, 0x60, 0x60)
-        }
+        };
+        let target = if self.is_light {
+            Color32::from_rgb(0x4A, 0x08, 0x08)
+        } else {
+            Color32::from_rgb(0xFF, 0xA8, 0xA8)
+        };
+        ensure_readable_contrast(base, self.sidebar, target, 4.7)
     }
 
     /// Curated color swatches for the Sensor Options picker.
@@ -322,9 +336,8 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// WCAG relative luminance contrast foreground (black or white).
-#[must_use]
-pub fn contrast_fg(bg: Color32) -> Color32 {
+/// WCAG relative luminance of an opaque sRGB color in `[0.0, 1.0]`.
+fn relative_luminance(c: Color32) -> f64 {
     let lin = |u: u8| {
         let v = f64::from(u) / 255.0;
         if v <= 0.04045 {
@@ -333,8 +346,36 @@ pub fn contrast_fg(bg: Color32) -> Color32 {
             ((v + 0.055) / 1.055).powf(2.4)
         }
     };
-    let lum = 0.2126 * lin(bg.r()) + 0.7152 * lin(bg.g()) + 0.0722 * lin(bg.b());
-    if lum > 0.179 {
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast ratio between two opaque colors (ranges from `1.0` to `21.0`).
+#[must_use]
+pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Gradually shift `fg` toward `target` only as much as needed to reach `min_ratio` against `bg`.
+fn ensure_readable_contrast(fg: Color32, bg: Color32, target: Color32, min_ratio: f64) -> Color32 {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    for step in 1..=20 {
+        let candidate = blend(fg, target, step as f32 / 20.0);
+        if contrast_ratio(candidate, bg) >= min_ratio {
+            return candidate;
+        }
+    }
+    target
+}
+
+/// WCAG relative luminance contrast foreground (black or white).
+#[must_use]
+pub fn contrast_fg(bg: Color32) -> Color32 {
+    if relative_luminance(bg) > 0.179 {
         Color32::BLACK
     } else {
         Color32::WHITE
@@ -370,20 +411,32 @@ fn rgb_to_hsl(c: Color32) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppTheme, Color32, parse_hex_color};
+    use super::{AppTheme, Color32, contrast_ratio, parse_hex_color};
 
     #[test]
-    fn semantic_warning_and_danger_preserve_normal_themes_and_fix_stylized_palettes() {
+    fn semantic_warning_and_danger_preserve_normal_themes_and_ensure_light_contrast() {
         let dark = AppTheme::built_in_dark();
         assert_eq!(dark.warning_color(), dark.yellow);
         assert_eq!(dark.danger_color(), dark.red);
+        assert!(contrast_ratio(dark.warning_color(), dark.sidebar) >= 4.5);
+        assert!(contrast_ratio(dark.danger_color(), dark.sidebar) >= 4.5);
 
+        // Built-in Light deepens #CA8A04 (2.55:1) and #DC2626 (4.19:1) to meet WCAG AA >= 4.5:1.
         let light = AppTheme::built_in_light();
-        assert_eq!(light.warning_color(), light.yellow);
-        assert_eq!(light.danger_color(), light.red);
+        assert!(contrast_ratio(light.warning_color(), light.sidebar) >= 4.5);
+        assert!(contrast_ratio(light.danger_color(), light.sidebar) >= 4.5);
+
+        // Light Omarchy themes (e.g. Catppuccin Latte, Flexoki Light) also meet WCAG AA.
+        let mut latte = AppTheme::built_in_light();
+        latte.sidebar = parse_hex_color("#EFF1F5").unwrap();
+        latte.yellow = parse_hex_color("#DF8E1D").unwrap();
+        latte.red = parse_hex_color("#D20F39").unwrap();
+        assert!(contrast_ratio(latte.warning_color(), latte.sidebar) >= 4.5);
+        assert!(contrast_ratio(latte.danger_color(), latte.sidebar) >= 4.5);
 
         // Omarchy matte-black remaps yellow to crimson (#b91c1c) while red is coral (#D35F5F).
         let mut matte_black = AppTheme::built_in_dark();
+        matte_black.sidebar = parse_hex_color("#0D0D0D").unwrap();
         matte_black.red = parse_hex_color("#D35F5F").unwrap();
         matte_black.yellow = parse_hex_color("#b91c1c").unwrap();
         assert_eq!(matte_black.danger_color(), matte_black.red);
@@ -391,6 +444,7 @@ mod tests {
             matte_black.warning_color(),
             Color32::from_rgb(0xE8, 0xB8, 0x38)
         );
+        assert!(contrast_ratio(matte_black.warning_color(), matte_black.sidebar) >= 4.5);
 
         // Omarchy hackerman remaps both red (green) and yellow (cyan).
         let mut hackerman = AppTheme::built_in_dark();
